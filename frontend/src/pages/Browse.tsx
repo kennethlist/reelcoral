@@ -8,6 +8,7 @@ import Pagination from "../components/Pagination";
 import ThumbnailPicker from "../components/ThumbnailPicker";
 import { useMusicPlayer, type MusicTrack } from "../hooks/useMusicPlayer";
 import { usePreferences, type Preferences } from "../hooks/usePreferences";
+import { useFullscreen } from "../hooks/useFullscreen";
 import { languageList } from "../utils/languages";
 
 function formatSize(bytes?: number): string {
@@ -246,24 +247,7 @@ export default function Browse({ onLogout }: { onLogout: () => void }) {
   const [thumbHashMap, setThumbHashMap] = useState<Record<string, ThumbnailInfo>>({});
   const [thumbGenerated, setThumbGenerated] = useState<Set<string>>(new Set());
 
-  // Fullscreen the whole document so it persists while navigating between folders.
-  // iOS Safari has no Fullscreen API; hide the toggle where it can't work.
-  const fullscreenSupported = typeof document !== "undefined" && !!document.fullscreenEnabled;
-  const [isFullscreen, setIsFullscreen] = useState(
-    () => typeof document !== "undefined" && !!document.fullscreenElement
-  );
-  useEffect(() => {
-    const onFs = () => setIsFullscreen(!!document.fullscreenElement);
-    document.addEventListener("fullscreenchange", onFs);
-    return () => document.removeEventListener("fullscreenchange", onFs);
-  }, []);
-  function toggleFullscreen() {
-    if (!document.fullscreenElement) {
-      document.documentElement.requestFullscreen().catch(() => {});
-    } else {
-      document.exitFullscreen().catch(() => {});
-    }
-  }
+  const { supported: fullscreenSupported, isFullscreen, toggle: toggleFullscreen } = useFullscreen();
 
   useEffect(() => {
     return () => {

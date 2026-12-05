@@ -2,6 +2,7 @@ import { useState, useEffect, useCallback, useRef } from "react";
 import { useSearchParams, useNavigate } from "react-router-dom";
 import { browse, BrowseEntry, setFileStatus, downloadUrl, compressedImageUrl, mediaUrl } from "../api";
 import { usePreferences } from "../hooks/usePreferences";
+import { useFullscreen } from "../hooks/useFullscreen";
 
 function isTouchDevice() {
   return "ontouchstart" in window || navigator.maxTouchPoints > 0;
@@ -51,8 +52,7 @@ export default function Gallery() {
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState("");
   const [controlsVisible, setControlsVisible] = useState(true);
-  const [isFullscreen, setIsFullscreen] = useState(false);
-  const fullscreenSupported = typeof document !== "undefined" && !!document.fullscreenEnabled;
+  const { supported: fullscreenSupported, isFullscreen, toggle: toggleFullscreen } = useFullscreen();
   const [isTouch] = useState(() => isTouchDevice());
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [pageDirection, setPageDirection] = useState<PageDirection>(() => loadSetting("pageDirection", ["normal", "reverse", "horseshoe"], "normal"));
@@ -413,8 +413,23 @@ export default function Gallery() {
       if ((e.target as HTMLElement).closest("[data-controls]")) return;
       // Ignore the click that can follow a pinch or pan
       if (suppressTapRef.current) return;
-      // While zoomed the page-turn zones are off: tap toggles controls, double-tap resets zoom
+      const rect = containerRef.current?.getBoundingClientRect();
+      if (!rect) return;
+      const x = e.clientX - rect.left;
+      const y = e.clientY - rect.top;
+
+      // While zoomed the wide page-turn zones are off (so taps while panning don't
+      // turn the page) — except narrow strips along the left/right edges, where the
+      // arrow buttons live, which still turn the page even with the overlay hidden.
+      // Elsewhere, tap toggles controls and double-tap resets zoom.
       if (zoomRef.current.scale > 1) {
+        const strip = Math.max(48, rect.width * 0.12);
+        if (x < strip || x > rect.width - strip) {
+          lastTapRef.current = 0;
+          if (pageDirection === "horseshoe") goTo(1);
+          else goTo((x < strip) === (pageDirection === "reverse") ? 1 : -1);
+          return;
+        }
         const now = Date.now();
         setControlsVisible((v) => !v);
         if (now - lastTapRef.current < 300) {
@@ -425,11 +440,6 @@ export default function Gallery() {
         }
         return;
       }
-
-      const rect = containerRef.current?.getBoundingClientRect();
-      if (!rect) return;
-      const x = e.clientX - rect.left;
-      const y = e.clientY - rect.top;
 
       if (pageDirection === "horseshoe") {
         // 3x3 grid: top row=next, middle(left=next, center=toggle, right=next), bottom(left=next, center=prev, right=next)
@@ -457,20 +467,6 @@ export default function Gallery() {
     },
     [isTouch, goTo, pageDirection, resetZoom]
   );
-
-  function toggleFullscreen() {
-    if (!document.fullscreenElement) {
-      containerRef.current?.requestFullscreen();
-    } else {
-      document.exitFullscreen();
-    }
-  }
-
-  useEffect(() => {
-    const onFs = () => setIsFullscreen(!!document.fullscreenElement);
-    document.addEventListener("fullscreenchange", onFs);
-    return () => document.removeEventListener("fullscreenchange", onFs);
-  }, []);
 
   // Close settings on outside click
   useEffect(() => {
@@ -568,6 +564,9 @@ export default function Gallery() {
     <div
       ref={containerRef}
       className={`fixed inset-0 bg-black flex flex-col select-none overflow-hidden ${!isTouch && !controlsVisible ? "cursor-none" : ""}`}
+      // Disable the browser's double-tap gesture so quick successive taps (e.g. tap the
+      // edge to reveal the arrows, then tap an arrow) each produce a click
+      style={{ touchAction: "manipulation" }}
       onMouseMove={handleMouseMove}
       onMouseLeave={handleMouseLeave}
       onClick={handleTap}

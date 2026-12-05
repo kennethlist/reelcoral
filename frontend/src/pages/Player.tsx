@@ -4,6 +4,7 @@ import Hls from "hls.js";
 import { getMediaInfo, startStream, stopStream, MediaInfo, SubtitleTrack, browse, BrowseEntry, setFileStatus } from "../api";
 import TrackSelector from "../components/TrackSelector";
 import { usePreferences, SubtitleFontSize } from "../hooks/usePreferences";
+import { useFullscreen } from "../hooks/useFullscreen";
 
 const subtitleSizeClass: Record<SubtitleFontSize, string> = {
   "small": "text-xl",
@@ -53,7 +54,7 @@ export default function Player() {
   const [paused, setPaused] = useState(true);
   const [volume, setVolume] = useState(1);
   const [muted, setMuted] = useState(false);
-  const [isFullscreen, setIsFullscreen] = useState(false);
+  const { isFullscreen, toggle: toggleFullscreen } = useFullscreen();
   const [controlsVisible, setControlsVisible] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [isSeeking, setIsSeeking] = useState(false);
@@ -521,13 +522,6 @@ export default function Player() {
     };
   }, []);
 
-  // Fullscreen change listener
-  useEffect(() => {
-    const onChange = () => setIsFullscreen(!!document.fullscreenElement);
-    document.addEventListener("fullscreenchange", onChange);
-    return () => document.removeEventListener("fullscreenchange", onChange);
-  }, []);
-
   // Auto-hide controls — use refs to avoid stale closures
   const settingsOpenRef = useRef(settingsOpen);
   settingsOpenRef.current = settingsOpen;
@@ -710,16 +704,6 @@ export default function Player() {
   function toggleMute() {
     const video = videoRef.current;
     if (video) video.muted = !video.muted;
-  }
-
-  function toggleFullscreen() {
-    const el = containerRef.current;
-    if (!el) return;
-    if (document.fullscreenElement) {
-      document.exitFullscreen();
-    } else {
-      el.requestFullscreen();
-    }
   }
 
   function currentPosition() {

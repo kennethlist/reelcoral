@@ -19,6 +19,7 @@ import {
   setFileStatus,
 } from "../api";
 import { usePreferences } from "../hooks/usePreferences";
+import { useFullscreen } from "../hooks/useFullscreen";
 import {
   extractTextAndImageInfo,
   buildFontString,
@@ -1211,9 +1212,7 @@ export default function Reader() {
   const [pageInputFocused, setPageInputFocused] = useState(false);
   const [pageInputValue, setPageInputValue] = useState("");
   const [isTouch] = useState(() => isTouchDevice());
-  const [isFullscreen, setIsFullscreen] = useState(false);
-  // iOS Safari has no Fullscreen API; hide the toggle where it can't work
-  const fullscreenSupported = typeof document !== "undefined" && !!document.fullscreenEnabled;
+  const { supported: fullscreenSupported, isFullscreen, toggle: toggleFullscreen } = useFullscreen();
   const hideTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const sliderDraggingRef = useRef(false);
   const suppressShowUntilRef = useRef(0); // timestamp to suppress showControls after click-toggle
@@ -1484,20 +1483,6 @@ export default function Reader() {
 
   // Note: tap zones (transparent overlay divs) handle all tap/click navigation
   // and overlay toggling — see the JSX below. No manual touch/click handlers needed.
-
-  function toggleFullscreen() {
-    if (!document.fullscreenElement) {
-      containerRef.current?.requestFullscreen().catch(() => {});
-    } else {
-      document.exitFullscreen().catch(() => {});
-    }
-  }
-
-  useEffect(() => {
-    const onFs = () => setIsFullscreen(!!document.fullscreenElement);
-    document.addEventListener("fullscreenchange", onFs);
-    return () => document.removeEventListener("fullscreenchange", onFs);
-  }, []);
 
   // Keyboard
   useEffect(() => {
