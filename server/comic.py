@@ -13,7 +13,7 @@ from flask import current_app
 from io import BytesIO
 
 from offload import BUSY, in_flight, run_blocking, singleflight
-from jxl import is_jxl, jxl_to_jpeg
+from jxl import is_jxl, jxl_decode
 
 comic_bp = Blueprint("comic", __name__)
 log = logging.getLogger(__name__)
@@ -164,10 +164,11 @@ def _white_margin_box(img):
 
 
 def _resize_image_data(data, max_width, quality=85, trim=False):
-    """Re-encode image data as JPEG, downscaled if wider than max_width (when
-    that is > 0) and with white margins cropped off all four sides when trim is set."""
+    """Re-encode image data (bytes, or an already decoded Pillow image) as
+    JPEG, downscaled if wider than max_width (when that is > 0) and with white
+    margins cropped off all four sides when trim is set."""
     from PIL import Image as PILImage
-    img = PILImage.open(BytesIO(data))
+    img = data if isinstance(data, PILImage.Image) else PILImage.open(BytesIO(data))
     if img.format == "JPEG" and 0 < max_width < img.width:
         # Let libjpeg downscale while decoding (1/2, 1/4 or 1/8, never below
         # the size asked for): several times faster than decoding a large scan
@@ -311,7 +312,7 @@ def _page_target(abs_path, page, page_name, max_width, trim):
     """Return (cache_file, mimetype, transcode) for a page at the given settings."""
     # When resizing, always output JPEG. JPEG XL pages are transcoded even at
     # full size: browsers can't be relied on to decode JXL and Pillow can't
-    # either, so ffmpeg (libjxl) handles the decode (near-lossless at full size).
+    # either, so jxl.py decodes them (re-encoded at q95 at full size).
     # Trimming white margins also re-encodes, since the crop changes the pixels.
     if max_width > 0 or is_jxl(page_name) or trim:
         return _comic_cache_path(abs_path, page, max_width, trim) + ".jpg", "image/jpeg", True
@@ -333,7 +334,7 @@ def _ensure_page(abs_path, page, page_name, max_width, trim, want_data=True, gon
 
     background marks the read-ahead: it only gets a render slot when no page
     request is waiting for one, and it skips a page that is already being
-    rendered (data is then None). low_priority additionally runs any ffmpeg
+    rendered (data is then None). low_priority additionally runs any JPEG XL
     decode at a lower CPU priority.
     """
     cached, mime, transcode = _page_target(abs_path, page, page_name, max_width, trim)
@@ -366,16 +367,14 @@ def _ensure_page(abs_path, page, page_name, max_width, trim, want_data=True, gon
             return False
         if transcode:
             quality = 85 if max_width > 0 else 95
-            if is_jxl(page_name) and not trim:
-                # ffmpeg subprocess: cooperative under gevent, no offload needed.
-                raw = jxl_to_jpeg(raw, max_width, quality=quality, nice=low_priority)
-            else:
-                if is_jxl(page_name):
-                    # Decode at full size first; Pillow then trims and resizes.
-                    raw = jxl_to_jpeg(raw, 0, quality=95, nice=low_priority)
-                    if raw is None:
-                        return False
-                raw = run_blocking(_resize_image_data, raw, max_width, quality, trim)
+            if is_jxl(page_name):
+                # Decoded by a subprocess (cooperative under gevent, no
+                # offload needed) into a Pillow image, which is then trimmed,
+                # resized and encoded like any other page.
+                raw = jxl_decode(raw, nice=low_priority)
+                if raw is None:
+                    return False
+            raw = run_blocking(_resize_image_data, raw, max_width, quality, trim)
             if raw is None:
                 return False
         _write_cache_atomic(cached, raw)
@@ -412,7 +411,7 @@ def _ensure_page(abs_path, page, page_name, max_width, trim, want_data=True, gon
 # 2. The rest of the archive, working outward from the reader (two pages ahead
 #    for every one behind), at low priority: only while no page request is
 #    waiting or rendering and the reader hasn't turned a page in the last
-#    REST_QUIET_S, with ffmpeg decodes niced. It stops when the archive is
+#    REST_QUIET_S, with JPEG XL decodes niced. It stops when the archive is
 #    done, when the reader opens another archive (or changes the size/trim
 #    settings), or after REST_IDLE_S without a page request.
 #
