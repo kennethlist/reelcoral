@@ -8,8 +8,6 @@ import {
   EbookInfo,
   getComicInfo,
   comicPageUrl,
-  prewarmComic,
-  cancelComicPrewarm,
   getPdfInfo,
   pdfPageUrl,
   downloadUrl,
@@ -739,52 +737,25 @@ function ImagePageReader({
     lastPageRef.current = currentPage;
   }
 
-  // Preload the pages around the current one: three in the direction of
+  // Preload the pages around the current one: two in the direction of
   // travel, one the other way. Requests for pages that are no longer nearby
   // are aborted rather than left to pile up, and none start until the current
-  // page is on screen.
+  // page is on screen. The server renders further ahead on its own: every
+  // page request (preloads included, via the X-Reader-Page header, which says
+  // where the reader really is) moves its read-ahead window.
   const preloadUrls = useMemo(() => {
     if (!ready || !pageMode) return [];
     const dir = directionRef.current;
-    return [dir, 2 * dir, -dir, 3 * dir]
+    return [dir, 2 * dir, -dir]
       .map((d) => currentPage + d)
       .filter((p) => p >= 0 && p < pageCount)
       .map(pageUrl);
   }, [ready, pageMode, currentPage, pageCount, pageUrl]);
-  useImagePreload(preloadUrls, 2, displayedUrl !== imageUrl);
-
-  // Track current page so the pre-render below starts where the reader is
-  // without restarting on every flip
-  const currentPageRef = useRef(currentPage);
-  currentPageRef.current = currentPage;
-
-  // Have the server render the whole archive at the current settings in the
-  // background, so page switches are served from its cache. (The browser used
-  // to download every page up front instead, which saturated the connection
-  // on archives of large images and kept going after the reader was closed.)
-  // The effect after this one tells the server where the reader is, so it
-  // keeps working outward from there.
-  useEffect(() => {
-    if (format === "pdf" || !ready || pageCount <= 0) return;
-    prewarmComic(path, currentPageRef.current, imageMaxWidth, settings.trimMargins);
-    const cancel = () => cancelComicPrewarm(path, imageMaxWidth, settings.trimMargins);
-    window.addEventListener("pagehide", cancel);
-    return () => {
-      window.removeEventListener("pagehide", cancel);
-      cancel();
-    };
-  }, [path, ready, pageCount, format, imageMaxWidth, settings.trimMargins]);
-
-  // Report page changes (once flipping settles) so the pre-render follows the
-  // reader, in whichever direction they are going.
-  useEffect(() => {
-    if (format === "pdf" || !ready || pageCount <= 0) return;
-    const timer = setTimeout(
-      () => prewarmComic(path, currentPage, imageMaxWidth, settings.trimMargins),
-      150
-    );
-    return () => clearTimeout(timer);
-  }, [currentPage]);
+  const preloadHeaders = useMemo(
+    () => (format === "pdf" ? undefined : { "X-Reader-Page": String(currentPage) }),
+    [format, currentPage]
+  );
+  useImagePreload(preloadUrls, 2, displayedUrl !== imageUrl, preloadHeaders);
 
   if (!ready && (!pageMode || !displayedUrl)) {
     return <div className="flex-1 flex items-center justify-center text-gray-400">Loading...</div>;

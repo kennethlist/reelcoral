@@ -5,14 +5,13 @@ import socket
 import hashlib
 import logging
 import threading
-import time
 import zipfile
 from collections import OrderedDict
 from flask import Blueprint, request, jsonify, send_file, session
 from flask import current_app
 from io import BytesIO
 
-from offload import BUSY, run_blocking, singleflight
+from offload import BUSY, in_flight, run_blocking, singleflight
 from jxl import is_jxl, jxl_to_jpeg
 
 comic_bp = Blueprint("comic", __name__)
@@ -323,7 +322,7 @@ def _ensure_page(abs_path, page, page_name, max_width, trim, want_data=True, gon
     gone, if given, reports whether the caller has stopped waiting; a render
     that hasn't started by then is skipped and data is _ABANDONED.
 
-    background marks the pre-render: it only gets a render slot when no page
+    background marks the read-ahead: it only gets a render slot when no page
     request is waiting for one, and it skips a page that is already being
     rendered (data is then None).
     """
@@ -335,24 +334,14 @@ def _ensure_page(abs_path, page, page_name, max_width, trim, want_data=True, gon
         if background:
             # The caller below already holds a slot.
             return render()
-        global _foreground_renders
-        # Counted only while this request is actually waiting on a slot or
-        # rendering, so a request whose client has gone can't keep the
-        # pre-render paused.
-        with _foreground_lock:
-            _foreground_renders += 1
+        if not _render_gate.acquire(gone):
+            return _ABANDONED
         try:
-            if not _render_gate.acquire(gone):
+            if gone and gone():
                 return _ABANDONED
-            try:
-                if gone and gone():
-                    return _ABANDONED
-                return render()
-            finally:
-                _render_gate.release()
+            return render()
         finally:
-            with _foreground_lock:
-                _foreground_renders -= 1
+            _render_gate.release()
 
     def render():
         if os.path.exists(cached):
@@ -403,148 +392,108 @@ def _ensure_page(abs_path, page, page_name, max_width, trim, want_data=True, gon
             return cached, mime, data
 
 
-# --- Background pre-rendering -------------------------------------------------
-# Opening an archive starts one job that walks its pages and renders each at
-# the reader's current settings into the page cache, so flipping pages serves
-# ready-made files instead of decoding and resizing a large image per request.
-# One job per user: opening another archive (or closing the reader) stops it.
+# --- Read-ahead -----------------------------------------------------------------
+# Each page the reader opens moves a small window of pages around it: the next
+# READ_AHEAD in the direction they are reading and READ_BEHIND the other way.
+# One background worker per user renders whatever in that window isn't cached
+# yet, then stops. So pages are ready before they are asked for, the work
+# follows the reader without the client reporting its position separately,
+# and it ends on its own once the reader stops: there is nothing to cancel.
+#
+# A page the client preloads carries the page the reader is actually on in
+# POSITION_HEADER, and the window is centred there rather than on the preload.
+# That also keeps the window moving while the pages turned to come from the
+# browser cache and so never reach the server.
 
-PREWARM_WORKERS = 2
-
-# Pages being rendered for a request right now. The background job waits while
-# this is non-zero, so the page the reader is waiting on gets the CPU.
-_foreground_renders = 0
-_foreground_lock = threading.Lock()
-
-
-def _prewarm_order(cursor, n, direction):
-    """Yield page indexes working outward from cursor: two in the direction
-    the reader is moving for every one the other way."""
-    yield cursor
-    fwd = back = 1
-    while True:
-        more_fwd = 0 <= cursor + direction * fwd < n
-        more_back = 0 <= cursor - direction * back < n
-        if not more_fwd and not more_back:
-            return
-        for _ in range(2):
-            p = cursor + direction * fwd
-            if 0 <= p < n:
-                yield p
-            fwd += 1
-        if more_back:
-            yield cursor - direction * back
-        back += 1
+READ_AHEAD = 8
+READ_BEHIND = 2
+POSITION_HEADER = "X-Reader-Page"
 
 
-class _PrewarmJob:
-    def __init__(self, abs_path, pages, max_width, trim, cursor):
-        self.abs_path = abs_path
-        self.pages = pages
-        self.max_width = max_width
-        self.trim = trim
-        self.cursor = cursor  # page the reader is on; work continues from here
-        self.direction = 1    # which way the reader last moved
-        self.cancelled = False
-        self.claimed = set()
+class _ReadAhead:
+    """One user's read-ahead: where they are and the worker serving it."""
+
+    def __init__(self):
         self.lock = threading.Lock()
+        self.target = None  # (abs_path, pages, max_width, trim)
+        self.cursor = 0
+        self.direction = 1
+        self.running = False
+        self.failed = set()  # (cache_file) that could not be rendered
 
-    def matches(self, abs_path, max_width, trim):
-        return (self.abs_path, self.max_width, self.trim) == (abs_path, max_width, trim)
-
-    def seek(self, page):
-        """The reader moved to page: keep working around it, favouring that direction."""
+    def point(self, abs_path, pages, max_width, trim, page):
+        """The reader opened page: centre the window there and make sure the worker runs."""
         with self.lock:
-            if page != self.cursor:
-                self.direction = 1 if page > self.cursor else -1
-                self.cursor = page
-
-    def _next_page(self):
-        """Claim the unrendered page nearest the reader, on either side."""
-        with self.lock:
-            n = len(self.pages)
-            cursor = min(max(self.cursor, 0), n - 1)
-            for p in _prewarm_order(cursor, n, self.direction):
-                if p not in self.claimed:
-                    self.claimed.add(p)
-                    return p
-        return None
-
-    def run(self):
-        while not self.cancelled:
-            if _foreground_renders:
-                time.sleep(0.02)
-                continue
-            p = self._next_page()
-            if p is None:
+            old = self.target
+            if old and (old[0], old[2], old[3]) == (abs_path, max_width, trim):
+                if page != self.cursor:
+                    self.direction = 1 if page > self.cursor else -1
+            else:
+                self.direction = 1
+                self.failed.clear()
+            self.target = (abs_path, pages, max_width, trim)
+            self.cursor = page
+            if self.running:
                 return
-            try:
-                _ensure_page(self.abs_path, p, self.pages[p], self.max_width, self.trim,
-                             want_data=False, background=True)
-            except Exception as e:
-                log.warning("Comic prewarm failed for %s page %d: %s", self.abs_path, p, e)
+            self.running = True
+        threading.Thread(target=self._run, daemon=True).start()
 
+    def _window(self):
+        """Page indexes to have ready, most wanted first."""
+        abs_path, pages, _, _ = self.target
+        n, c, d = len(pages), self.cursor, self.direction
+        ahead = [c + d * i for i in range(1, READ_AHEAD + 1)]
+        behind = [c - d * i for i in range(1, READ_BEHIND + 1)]
+        # The page itself first (in case its own request was abandoned), then
+        # the next two, the one behind, and the rest.
+        order = [c] + ahead[:2] + behind[:1] + ahead[2:] + behind[1:]
+        return [p for p in order if 0 <= p < n]
 
-_prewarm_jobs = {}  # user -> _PrewarmJob
-_prewarm_lock = threading.Lock()
-
-
-def _prewarm_args():
-    data = request.get_json(silent=True) or {}
-    try:
-        return (str(data.get("path", "")), int(data.get("page", 0) or 0),
-                int(data.get("maxWidth", 0) or 0), bool(data.get("trim")))
-    except (TypeError, ValueError):
+    def _next(self):
+        """The most wanted page in the window that still needs rendering, or
+        None. Called with self.lock held."""
+        abs_path, pages, max_width, trim = self.target
+        for p in self._window():
+            cached, _, _ = _page_target(abs_path, p, pages[p], max_width, trim)
+            if cached in self.failed or os.path.exists(cached):
+                continue
+            if in_flight(("comic_page", cached)):
+                continue  # a page request is rendering it already
+            return abs_path, p, pages[p], max_width, trim, cached
         return None
 
+    def _run(self):
+        while True:
+            with self.lock:
+                # Checked under the lock point() takes, so a move of the
+                # window either is seen here or finds running False and
+                # starts a new worker.
+                job = self._next()
+                if job is None:
+                    self.running = False
+                    return
+            abs_path, p, name, max_width, trim, cached = job
+            try:
+                _, _, data = _ensure_page(abs_path, p, name, max_width, trim,
+                                          want_data=False, background=True)
+                if data is False:
+                    self.failed.add(cached)
+            except Exception as e:
+                log.warning("Comic read-ahead failed for %s page %d: %s", abs_path, p, e)
+                self.failed.add(cached)
 
-@comic_bp.route("/prewarm", methods=["POST"])
-def comic_prewarm():
-    args = _prewarm_args()
-    if args is None:
-        return jsonify({"error": "invalid parameters"}), 400
-    path, page, max_width, trim = args
-    root = current_app.config["MEDIA"]["media"]["root"]
-    abs_path = _resolve_path(root, path)
-    if not abs_path or not os.path.isfile(abs_path):
-        return jsonify({"error": "not found"}), 404
-    pages = _get_comic_pages(abs_path)
-    if not pages:
-        return jsonify({"ok": True})
 
+_read_ahead = {}  # user -> _ReadAhead
+_read_ahead_lock = threading.Lock()
+
+
+def _point_read_ahead(abs_path, pages, max_width, trim, page):
     user = session.get("user")
-    with _prewarm_lock:
-        old = _prewarm_jobs.get(user)
-        if old and not old.cancelled and old.matches(abs_path, max_width, trim):
-            old.seek(page)
-            return jsonify({"ok": True})
-        if old:
-            old.cancelled = True
-        job = _PrewarmJob(abs_path, pages, max_width, trim, page)
-        _prewarm_jobs[user] = job
-    for _ in range(PREWARM_WORKERS):
-        threading.Thread(target=job.run, daemon=True).start()
-    return jsonify({"ok": True})
-
-
-@comic_bp.route("/prewarm/cancel", methods=["POST"])
-def comic_prewarm_cancel():
-    args = _prewarm_args()
-    if args is None:
-        return jsonify({"error": "invalid parameters"}), 400
-    path, _, max_width, trim = args
-    root = current_app.config["MEDIA"]["media"]["root"]
-    abs_path = _resolve_path(root, path)
-    user = session.get("user")
-    with _prewarm_lock:
-        job = _prewarm_jobs.get(user)
-        # Only stop the exact job being closed: a cancel for the previous
-        # archive (or previous quality setting) can arrive after the next
-        # job has started, and must not kill it.
-        if job and job.matches(abs_path, max_width, trim):
-            job.cancelled = True
-            del _prewarm_jobs[user]
-    return jsonify({"ok": True})
+    with _read_ahead_lock:
+        ra = _read_ahead.get(user)
+        if ra is None:
+            ra = _read_ahead[user] = _ReadAhead()
+    ra.point(abs_path, pages, max_width, trim, page)
 
 
 @comic_bp.route("/page")
@@ -564,6 +513,11 @@ def comic_page():
     pages = _get_comic_pages(abs_path)
     if page < 0 or page >= len(pages):
         return jsonify({"error": "page out of range"}), 400
+
+    at = request.headers.get(POSITION_HEADER, type=int)
+    if at is None or not 0 <= at < len(pages):
+        at = page
+    _point_read_ahead(abs_path, pages, max_width, trim, at)
 
     cached, mime, data = _ensure_page(abs_path, page, pages[page], max_width, trim,
                                       gone=_client_gone_check())

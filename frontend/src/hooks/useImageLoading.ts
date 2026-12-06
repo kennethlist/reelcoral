@@ -24,7 +24,11 @@ const SLOW_MS = 300;
  * (and so sits in the HTTP cache) an Image decodes it from there, so the
  * <img> that shows the URL next has it ready.
  */
-function startLoad(url: string, onDone: (ok: boolean) => void): () => void {
+function startLoad(
+  url: string,
+  onDone: (ok: boolean) => void,
+  headers?: Record<string, string>
+): () => void {
   const ctrl = new AbortController();
   let img: HTMLImageElement | null = null;
   let finished = false;
@@ -38,7 +42,7 @@ function startLoad(url: string, onDone: (ok: boolean) => void): () => void {
     onDone(ok);
   };
 
-  fetch(url, { signal: ctrl.signal, credentials: "same-origin" })
+  fetch(url, { signal: ctrl.signal, credentials: "same-origin", headers })
     .then(async (res) => {
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
       await res.arrayBuffer(); // read it all, so it is complete in the cache
@@ -115,14 +119,23 @@ export function useImageSwap(targetUrl: string): { displayedUrl: string; slow: b
  * requests for URLs no longer in it are aborted; unmounting aborts them all.
  * While `paused`, no new requests start (ones already running carry on), so
  * the image the user is waiting for isn't competing with its neighbours.
+ * `headers` go with each request (the value current when it starts); they
+ * don't change what is cached, only what the server learns from the request.
  */
-export function useImagePreload(urls: string[], concurrency = 2, paused = false) {
+export function useImagePreload(
+  urls: string[],
+  concurrency = 2,
+  paused = false,
+  headers?: Record<string, string>
+) {
   const stateRef = useRef({
     wanted: [] as string[],
     inflight: new Map<string, () => void>(),
     failed: new Set<string>(),
     paused: false,
+    headers: undefined as Record<string, string> | undefined,
   });
+  stateRef.current.headers = headers;
 
   const key = urls.join("\n");
   useEffect(() => {
@@ -142,11 +155,15 @@ export function useImagePreload(urls: string[], concurrency = 2, paused = false)
         if (loaded.has(url) || st.failed.has(url) || st.inflight.has(url)) continue;
         st.inflight.set(
           url,
-          startLoad(url, (ok) => {
-            st.inflight.delete(url);
-            if (!ok) st.failed.add(url);
-            pump();
-          })
+          startLoad(
+            url,
+            (ok) => {
+              st.inflight.delete(url);
+              if (!ok) st.failed.add(url);
+              pump();
+            },
+            st.headers
+          )
         );
       }
     };

@@ -37,6 +37,12 @@ _calls_lock = threading.Lock()
 BUSY = object()
 
 
+def in_flight(key):
+    """Whether a singleflight call for key is running right now."""
+    with _calls_lock:
+        return key in _calls
+
+
 def singleflight(key, fn, wait=True):
     """Run fn at most once for concurrent callers sharing key.
 

@@ -311,26 +311,6 @@ export function comicPageUrl(path: string, page: number, maxWidth = 0, trim = fa
   return url;
 }
 
-// Ask the server to render the archive's pages at these settings in the
-// background, starting from `page`. Replaces any pre-render already running.
-export function prewarmComic(path: string, page: number, maxWidth = 0, trim = false): void {
-  apiFetch("/api/comic/prewarm", {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ path, page, maxWidth, trim }),
-  }).catch(() => {});
-}
-
-// Stop the background pre-render started with the same arguments. Sent as a beacon so it still goes out when
-// the reader is being closed or the tab is going away.
-export function cancelComicPrewarm(path: string, maxWidth = 0, trim = false): void {
-  const body = new Blob([JSON.stringify({ path, maxWidth, trim })], { type: "application/json" });
-  try {
-    if (navigator.sendBeacon("/api/comic/prewarm/cancel", body)) return;
-  } catch {}
-  fetch("/api/comic/prewarm/cancel", { method: "POST", body, keepalive: true }).catch(() => {});
-}
-
 // PDF API
 export interface PdfInfo {
   page_count: number;
