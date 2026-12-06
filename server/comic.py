@@ -5,6 +5,7 @@ import socket
 import hashlib
 import logging
 import threading
+import time
 import zipfile
 from collections import OrderedDict
 from flask import Blueprint, request, jsonify, send_file, session
@@ -519,12 +520,24 @@ def comic_page():
         at = page
     _point_read_ahead(abs_path, pages, max_width, trim, at)
 
+    t0 = time.monotonic()
     cached, mime, data = _ensure_page(abs_path, page, pages[page], max_width, trim,
                                       gone=_client_gone_check())
+    ms = round((time.monotonic() - t0) * 1000)
     if data is _ABANDONED:
         return "", 499  # nobody is listening
     if data is False:
         return jsonify({"error": "failed to read page"}), 500
+    # How long the server spent on this page, visible per request in the
+    # browser's devtools (Network > Timing): "hit" came from the page cache,
+    # "render" was decoded/resized for this request (or joined one running).
+    kind = "hit" if data is None else "render"
+    if ms >= 1000:
+        log.info("Slow comic page: %s page %d (%s, jxl=%s) took %d ms",
+                 path, page, kind, is_jxl(pages[page]), ms)
     if data is None:
-        return send_file(cached, mimetype=mime, max_age=PAGE_MAX_AGE)
-    return send_file(BytesIO(data), mimetype=mime, max_age=PAGE_MAX_AGE)
+        resp = send_file(cached, mimetype=mime, max_age=PAGE_MAX_AGE)
+    else:
+        resp = send_file(BytesIO(data), mimetype=mime, max_age=PAGE_MAX_AGE)
+    resp.headers["Server-Timing"] = f'page;desc="{kind}";dur={ms}'
+    return resp
