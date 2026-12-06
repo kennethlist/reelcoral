@@ -237,13 +237,17 @@ class _RenderGate:
     def __init__(self, slots):
         self.free = slots
         self.waiters = []     # page requests, newest last
-        self.background = []  # pre-render workers, oldest first
+        self.background = []  # read-ahead workers, oldest first
+        self.foreground = 0   # page requests waiting for or holding a slot
         self.lock = threading.Lock()
 
     def acquire(self, gone=None, background=False):
         """Wait for a slot. Returns False, without a slot, if gone() turns
-        true first."""
+        true first. A page request that gets a slot must hand it back with
+        release(background=False)."""
         with self.lock:
+            if not background:
+                self.foreground += 1
             if self.free > 0:
                 self.free -= 1
                 return True
@@ -255,14 +259,18 @@ class _RenderGate:
                 with self.lock:
                     if ev in queue:
                         queue.remove(ev)
+                        if not background:
+                            self.foreground -= 1
                         return False
                 # The slot was handed over just as the client left: pass it on.
-                self.release()
+                self.release(background)
                 return False
         return True
 
-    def release(self):
+    def release(self, background=False):
         with self.lock:
+            if not background:
+                self.foreground -= 1
             if self.waiters:
                 self.waiters.pop().set()
             elif self.background:
@@ -312,7 +320,7 @@ def _page_target(abs_path, page, page_name, max_width, trim):
 
 
 def _ensure_page(abs_path, page, page_name, max_width, trim, want_data=True, gone=None,
-                 background=False):
+                 background=False, low_priority=False):
     """Make sure the page is in the on-disk cache, rendering it if needed.
 
     Returns (cache_file, mimetype, data). data is the page bytes when this call
@@ -325,7 +333,8 @@ def _ensure_page(abs_path, page, page_name, max_width, trim, want_data=True, gon
 
     background marks the read-ahead: it only gets a render slot when no page
     request is waiting for one, and it skips a page that is already being
-    rendered (data is then None).
+    rendered (data is then None). low_priority additionally runs any ffmpeg
+    decode at a lower CPU priority.
     """
     cached, mime, transcode = _page_target(abs_path, page, page_name, max_width, trim)
     if os.path.exists(cached):
@@ -359,11 +368,11 @@ def _ensure_page(abs_path, page, page_name, max_width, trim, want_data=True, gon
             quality = 85 if max_width > 0 else 95
             if is_jxl(page_name) and not trim:
                 # ffmpeg subprocess: cooperative under gevent, no offload needed.
-                raw = jxl_to_jpeg(raw, max_width, quality=quality)
+                raw = jxl_to_jpeg(raw, max_width, quality=quality, nice=low_priority)
             else:
                 if is_jxl(page_name):
                     # Decode at full size first; Pillow then trims and resizes.
-                    raw = jxl_to_jpeg(raw, 0, quality=95)
+                    raw = jxl_to_jpeg(raw, 0, quality=95, nice=low_priority)
                     if raw is None:
                         return False
                 raw = run_blocking(_resize_image_data, raw, max_width, quality, trim)
@@ -382,7 +391,7 @@ def _ensure_page(abs_path, page, page_name, max_width, trim, want_data=True, gon
         try:
             data = singleflight(("comic_page", cached), produce, wait=False)
         finally:
-            _render_gate.release()
+            _render_gate.release(background=True)
         return cached, mime, (None if data is BUSY else data)
 
     while True:
@@ -394,12 +403,22 @@ def _ensure_page(abs_path, page, page_name, max_width, trim, want_data=True, gon
 
 
 # --- Read-ahead -----------------------------------------------------------------
-# Each page the reader opens moves a small window of pages around it: the next
-# READ_AHEAD in the direction they are reading and READ_BEHIND the other way.
-# One background worker per user renders whatever in that window isn't cached
-# yet, then stops. So pages are ready before they are asked for, the work
-# follows the reader without the client reporting its position separately,
-# and it ends on its own once the reader stops: there is nothing to cancel.
+# Every page the reader opens tells the server where they are; one background
+# worker per user then gets pages ready before they are asked for, in two tiers:
+#
+# 1. The window: the next READ_AHEAD pages in the direction they are reading
+#    and READ_BEHIND the other way. Rendered straight away, so the next pages
+#    are always ready.
+# 2. The rest of the archive, working outward from the reader (two pages ahead
+#    for every one behind), at low priority: only while no page request is
+#    waiting or rendering and the reader hasn't turned a page in the last
+#    REST_QUIET_S, with ffmpeg decodes niced. It stops when the archive is
+#    done, when the reader opens another archive (or changes the size/trim
+#    settings), or after REST_IDLE_S without a page request.
+#
+# A move of the reader always takes effect at the next page the worker picks:
+# window pages come before the rest. Nothing has to be started or cancelled
+# by the client.
 #
 # A page the client preloads carries the page the reader is actually on in
 # POSITION_HEADER, and the window is centred there rather than on the preload.
@@ -408,7 +427,25 @@ def _ensure_page(abs_path, page, page_name, max_width, trim, want_data=True, gon
 
 READ_AHEAD = 8
 READ_BEHIND = 2
+REST_QUIET_S = 0.5
+REST_IDLE_S = 600
 POSITION_HEADER = "X-Reader-Page"
+
+
+def _outward(cursor, n, direction):
+    """Page indexes working outward from cursor: two in the direction of
+    travel for every one the other way, then whatever is left on one side."""
+    fwd = back = 1
+    while 0 <= cursor + direction * fwd < n or 0 <= cursor - direction * back < n:
+        for _ in range(2):
+            p = cursor + direction * fwd
+            if 0 <= p < n:
+                yield p
+            fwd += 1
+        p = cursor - direction * back
+        if 0 <= p < n:
+            yield p
+        back += 1
 
 
 class _ReadAhead:
@@ -419,8 +456,9 @@ class _ReadAhead:
         self.target = None  # (abs_path, pages, max_width, trim)
         self.cursor = 0
         self.direction = 1
+        self.last_seen = 0.0  # time.monotonic() of the last page request
         self.running = False
-        self.failed = set()  # (cache_file) that could not be rendered
+        self.done = set()     # page indexes known to be cached (or failed)
 
     def point(self, abs_path, pages, max_width, trim, page):
         """The reader opened page: centre the window there and make sure the worker runs."""
@@ -431,18 +469,18 @@ class _ReadAhead:
                     self.direction = 1 if page > self.cursor else -1
             else:
                 self.direction = 1
-                self.failed.clear()
+                self.done = set()
             self.target = (abs_path, pages, max_width, trim)
             self.cursor = page
+            self.last_seen = time.monotonic()
             if self.running:
                 return
             self.running = True
         threading.Thread(target=self._run, daemon=True).start()
 
     def _window(self):
-        """Page indexes to have ready, most wanted first."""
-        abs_path, pages, _, _ = self.target
-        n, c, d = len(pages), self.cursor, self.direction
+        """Window page indexes, most wanted first."""
+        n, c, d = len(self.target[1]), self.cursor, self.direction
         ahead = [c + d * i for i in range(1, READ_AHEAD + 1)]
         behind = [c - d * i for i in range(1, READ_BEHIND + 1)]
         # The page itself first (in case its own request was abandoned), then
@@ -451,37 +489,54 @@ class _ReadAhead:
         return [p for p in order if 0 <= p < n]
 
     def _next(self):
-        """The most wanted page in the window that still needs rendering, or
-        None. Called with self.lock held."""
+        """(job, urgent): the most wanted page that still needs rendering, and
+        whether it is in the window. job is None when there is nothing left.
+        Called with self.lock held."""
         abs_path, pages, max_width, trim = self.target
-        for p in self._window():
-            cached, _, _ = _page_target(abs_path, p, pages[p], max_width, trim)
-            if cached in self.failed or os.path.exists(cached):
-                continue
-            if in_flight(("comic_page", cached)):
-                continue  # a page request is rendering it already
-            return abs_path, p, pages[p], max_width, trim, cached
-        return None
+        window = self._window()
+        in_window = set(window)
+        rest = (p for p in _outward(self.cursor, len(pages), self.direction)
+                if p not in in_window)
+        for urgent, order in ((True, window), (False, rest)):
+            for p in order:
+                if p in self.done:
+                    continue
+                cached, _, _ = _page_target(abs_path, p, pages[p], max_width, trim)
+                if os.path.exists(cached):
+                    self.done.add(p)
+                    continue
+                if in_flight(("comic_page", cached)):
+                    continue  # a page request is rendering it already
+                return (abs_path, p, pages[p], max_width, trim), urgent
+        return None, False
 
     def _run(self):
         while True:
             with self.lock:
                 # Checked under the lock point() takes, so a move of the
-                # window either is seen here or finds running False and
+                # reader either is seen here or finds running False and
                 # starts a new worker.
-                job = self._next()
-                if job is None:
+                job, urgent = self._next()
+                idle = time.monotonic() - self.last_seen
+                if job is None or (not urgent and idle > REST_IDLE_S):
                     self.running = False
                     return
-            abs_path, p, name, max_width, trim, cached = job
+            if not urgent and (_render_gate.foreground or idle < REST_QUIET_S):
+                time.sleep(0.1)  # stay out of the way, then look again
+                continue
+            abs_path, p, name, max_width, trim = job
             try:
                 _, _, data = _ensure_page(abs_path, p, name, max_width, trim,
-                                          want_data=False, background=True)
-                if data is False:
-                    self.failed.add(cached)
+                                          want_data=False, background=True,
+                                          low_priority=not urgent)
+                failed = data is False
             except Exception as e:
                 log.warning("Comic read-ahead failed for %s page %d: %s", abs_path, p, e)
-                self.failed.add(cached)
+                failed = True
+            if failed:
+                with self.lock:
+                    if self.target and self.target[0] == abs_path:
+                        self.done.add(p)  # don't retry it in a loop
 
 
 _read_ahead = {}  # user -> _ReadAhead

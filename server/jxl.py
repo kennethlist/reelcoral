@@ -23,9 +23,10 @@ def ffmpeg_jpeg_quality(quality):
     return max(1, min(31, (100 - quality) * 31 // 100 + 1))
 
 
-def jxl_to_jpeg(data, max_width=0, quality=85, timeout=30):
+def jxl_to_jpeg(data, max_width=0, quality=85, timeout=30, nice=False):
     """Decode JXL bytes with ffmpeg and return JPEG bytes, downscaled to
-    max_width when that is > 0. Returns None on failure.
+    max_width when that is > 0. Returns None on failure. nice runs ffmpeg at
+    a lower CPU priority, for background work.
 
     subprocess is cooperative under gevent, so this is safe to call from a
     request greenlet without run_blocking().
@@ -37,6 +38,8 @@ def jxl_to_jpeg(data, max_width=0, quality=85, timeout=30):
         cmd += ["-vf", f"scale='min({max_width},iw)':-1"]
     cmd += ["-c:v", "mjpeg", "-q:v", str(ffmpeg_jpeg_quality(quality)),
             "-f", "image2pipe", "pipe:1"]
+    if nice:
+        cmd = ["nice", "-n", "10"] + cmd
     try:
         result = subprocess.run(cmd, input=data, capture_output=True, timeout=timeout)
     except Exception as e:
