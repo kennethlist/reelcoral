@@ -33,12 +33,17 @@ _calls = {}
 _calls_lock = threading.Lock()
 
 
-def singleflight(key, fn):
+# Returned by singleflight(..., wait=False) when another caller is already running fn.
+BUSY = object()
+
+
+def singleflight(key, fn, wait=True):
     """Run fn at most once for concurrent callers sharing key.
 
     The first caller executes fn; concurrent duplicates wait and receive the
     same result (or exception). Prevents thundering herds on identical work
     (thumbnail generation, PDF page renders, audio transcodes, ...).
+    With wait=False a duplicate returns BUSY at once instead of waiting.
     """
     with _calls_lock:
         entry = _calls.get(key)
@@ -48,6 +53,8 @@ def singleflight(key, fn):
             owner = True
         else:
             owner = False
+    if not owner and not wait:
+        return BUSY
 
     if owner:
         try:

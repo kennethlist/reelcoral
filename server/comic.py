@@ -12,7 +12,7 @@ from flask import Blueprint, request, jsonify, send_file, session
 from flask import current_app
 from io import BytesIO
 
-from offload import run_blocking, singleflight
+from offload import BUSY, run_blocking, singleflight
 from jxl import is_jxl, jxl_to_jpeg
 
 comic_bp = Blueprint("comic", __name__)
@@ -219,33 +219,54 @@ PAGE_MAX_AGE = 86400
 
 
 class _RenderGate:
-    """Caps how many pages render at once, serving the newest waiter first.
+    """Caps how many pages render at once.
 
     Without a cap, flipping quickly through pages that aren't cached yet
     starts a full-size decode for every page passed; they all run at once,
     each slower for it, and the page actually on screen waits behind them.
-    Newest-first means that page is the next one to get a slot.
+
+    Page requests are served newest first, so the page the reader is on now
+    is the next to get a slot; the background pre-render only gets a slot
+    when no page request is waiting. A page request whose client hangs up
+    while it waits leaves the queue (checked every GONE_POLL_S) instead of
+    sitting in it until its turn comes.
     """
+
+    GONE_POLL_S = 0.25
 
     def __init__(self, slots):
         self.free = slots
-        self.waiters = []
+        self.waiters = []     # page requests, newest last
+        self.background = []  # pre-render workers, oldest first
         self.lock = threading.Lock()
 
-    def __enter__(self):
+    def acquire(self, gone=None, background=False):
+        """Wait for a slot. Returns False, without a slot, if gone() turns
+        true first."""
         with self.lock:
             if self.free > 0:
                 self.free -= 1
-                return self
+                return True
             ev = threading.Event()
-            self.waiters.append(ev)
-        ev.wait()  # the slot is handed over by __exit__
-        return self
+            queue = self.background if background else self.waiters
+            queue.append(ev)
+        while not ev.wait(self.GONE_POLL_S):
+            if gone and gone():
+                with self.lock:
+                    if ev in queue:
+                        queue.remove(ev)
+                        return False
+                # The slot was handed over just as the client left: pass it on.
+                self.release()
+                return False
+        return True
 
-    def __exit__(self, *exc):
+    def release(self):
         with self.lock:
             if self.waiters:
                 self.waiters.pop().set()
+            elif self.background:
+                self.background.pop(0).set()
             else:
                 self.free += 1
 
@@ -290,7 +311,8 @@ def _page_target(abs_path, page, page_name, max_width, trim):
     return _comic_cache_path(abs_path, page) + ext, _MIME_MAP.get(ext, "image/jpeg"), False
 
 
-def _ensure_page(abs_path, page, page_name, max_width, trim, want_data=True, gone=None):
+def _ensure_page(abs_path, page, page_name, max_width, trim, want_data=True, gone=None,
+                 background=False):
     """Make sure the page is in the on-disk cache, rendering it if needed.
 
     Returns (cache_file, mimetype, data). data is the page bytes when this call
@@ -300,16 +322,37 @@ def _ensure_page(abs_path, page, page_name, max_width, trim, want_data=True, gon
 
     gone, if given, reports whether the caller has stopped waiting; a render
     that hasn't started by then is skipped and data is _ABANDONED.
+
+    background marks the pre-render: it only gets a render slot when no page
+    request is waiting for one, and it skips a page that is already being
+    rendered (data is then None).
     """
     cached, mime, transcode = _page_target(abs_path, page, page_name, max_width, trim)
     if os.path.exists(cached):
         return cached, mime, None
 
     def produce():
-        with _render_gate:
-            if gone and gone():
-                return _ABANDONED
+        if background:
+            # The caller below already holds a slot.
             return render()
+        global _foreground_renders
+        # Counted only while this request is actually waiting on a slot or
+        # rendering, so a request whose client has gone can't keep the
+        # pre-render paused.
+        with _foreground_lock:
+            _foreground_renders += 1
+        try:
+            if not _render_gate.acquire(gone):
+                return _ABANDONED
+            try:
+                if gone and gone():
+                    return _ABANDONED
+                return render()
+            finally:
+                _render_gate.release()
+        finally:
+            with _foreground_lock:
+                _foreground_renders -= 1
 
     def render():
         if os.path.exists(cached):
@@ -338,6 +381,19 @@ def _ensure_page(abs_path, page, page_name, max_width, trim, want_data=True, gon
                 return False
         _write_cache_atomic(cached, raw)
         return raw
+
+    if background:
+        # Take the slot before claiming the page, so a page request for the
+        # same page never ends up waiting on a pre-render that is itself
+        # waiting behind page requests. And never wait on someone else's
+        # render while holding the slot (that render may need it): a page
+        # already being rendered is left to whoever is doing it.
+        _render_gate.acquire(background=True)
+        try:
+            data = singleflight(("comic_page", cached), produce, wait=False)
+        finally:
+            _render_gate.release()
+        return cached, mime, (None if data is BUSY else data)
 
     while True:
         data = singleflight(("comic_page", cached), produce)
@@ -423,7 +479,8 @@ class _PrewarmJob:
             if p is None:
                 return
             try:
-                _ensure_page(self.abs_path, p, self.pages[p], self.max_width, self.trim, want_data=False)
+                _ensure_page(self.abs_path, p, self.pages[p], self.max_width, self.trim,
+                             want_data=False, background=True)
             except Exception as e:
                 log.warning("Comic prewarm failed for %s page %d: %s", self.abs_path, p, e)
 
@@ -508,15 +565,8 @@ def comic_page():
     if page < 0 or page >= len(pages):
         return jsonify({"error": "page out of range"}), 400
 
-    global _foreground_renders
-    with _foreground_lock:
-        _foreground_renders += 1
-    try:
-        cached, mime, data = _ensure_page(abs_path, page, pages[page], max_width, trim,
-                                          gone=_client_gone_check())
-    finally:
-        with _foreground_lock:
-            _foreground_renders -= 1
+    cached, mime, data = _ensure_page(abs_path, page, pages[page], max_width, trim,
+                                      gone=_client_gone_check())
     if data is _ABANDONED:
         return "", 499  # nobody is listening
     if data is False:

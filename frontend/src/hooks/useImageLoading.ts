@@ -13,26 +13,52 @@ const SETTLE_MS = 120;
 // How long a page may take before the loading indicator appears.
 const SLOW_MS = 300;
 
-/** Start loading url. The returned function aborts the request if it is still running. */
+/**
+ * Start loading url. The returned function aborts the request if it is still running.
+ *
+ * The download goes through fetch() so that it can really be cancelled:
+ * clearing the src of a detached Image does not reliably abort its request
+ * (notably in Safari), and requests that keep running after the reader has
+ * moved on hold on to the browser's handful of connections to the server
+ * until the page on screen queues behind them. Once the body has arrived
+ * (and so sits in the HTTP cache) an Image decodes it from there, so the
+ * <img> that shows the URL next has it ready.
+ */
 function startLoad(url: string, onDone: (ok: boolean) => void): () => void {
-  const img = new Image();
-  let done = false;
-  img.onload = () => {
-    done = true;
-    if (loaded.size >= LOADED_MAX) loaded.clear();
-    loaded.add(url);
-    onDone(true);
+  const ctrl = new AbortController();
+  let img: HTMLImageElement | null = null;
+  let finished = false;
+  const finish = (ok: boolean) => {
+    if (finished) return;
+    finished = true;
+    if (ok) {
+      if (loaded.size >= LOADED_MAX) loaded.clear();
+      loaded.add(url);
+    }
+    onDone(ok);
   };
-  img.onerror = () => {
-    done = true;
-    onDone(false);
-  };
-  img.src = url;
+
+  fetch(url, { signal: ctrl.signal, credentials: "same-origin" })
+    .then(async (res) => {
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      await res.arrayBuffer(); // read it all, so it is complete in the cache
+      if (ctrl.signal.aborted) return;
+      img = new Image();
+      img.onload = () => finish(true);
+      img.onerror = () => finish(false);
+      img.src = url;
+    })
+    .catch(() => {
+      if (!ctrl.signal.aborted) finish(false);
+    });
+
   return () => {
-    img.onload = null;
-    img.onerror = null;
-    // Clearing src is what actually cancels the network request.
-    if (!done) img.src = "";
+    finished = true;
+    ctrl.abort();
+    if (img) {
+      img.onload = null;
+      img.onerror = null;
+    }
   };
 }
 
