@@ -1,5 +1,7 @@
 import os
 import re
+import select
+import socket
 import hashlib
 import logging
 import threading
@@ -216,6 +218,66 @@ _MIME_MAP = {".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".png": "image/png",
 PAGE_MAX_AGE = 86400
 
 
+class _RenderGate:
+    """Caps how many pages render at once, serving the newest waiter first.
+
+    Without a cap, flipping quickly through pages that aren't cached yet
+    starts a full-size decode for every page passed; they all run at once,
+    each slower for it, and the page actually on screen waits behind them.
+    Newest-first means that page is the next one to get a slot.
+    """
+
+    def __init__(self, slots):
+        self.free = slots
+        self.waiters = []
+        self.lock = threading.Lock()
+
+    def __enter__(self):
+        with self.lock:
+            if self.free > 0:
+                self.free -= 1
+                return self
+            ev = threading.Event()
+            self.waiters.append(ev)
+        ev.wait()  # the slot is handed over by __exit__
+        return self
+
+    def __exit__(self, *exc):
+        with self.lock:
+            if self.waiters:
+                self.waiters.pop().set()
+            else:
+                self.free += 1
+
+
+_render_gate = _RenderGate(max(2, min(4, (os.cpu_count() or 2) - 1)))
+
+# Result of a render that was skipped because whoever asked for it had gone.
+_ABANDONED = object()
+
+
+def _client_gone_check():
+    """Return a function telling whether this request's client has hung up
+    (the reader moved on and the browser aborted the image request)."""
+    sock = request.environ.get("gunicorn.socket")
+    if sock is None:
+        return None
+    raw = getattr(sock, "_sock", sock)  # gevent wraps the real socket
+
+    def gone():
+        try:
+            # The request has been read in full and nothing more is sent on
+            # this connection, so "readable" can only mean it was closed.
+            if not select.select([raw], [], [], 0)[0]:
+                return False
+            return raw.recv(1, socket.MSG_PEEK) == b""
+        except (BlockingIOError, InterruptedError):
+            return False
+        except (OSError, ValueError):
+            return True
+    return gone
+
+
 def _page_target(abs_path, page, page_name, max_width, trim):
     """Return (cache_file, mimetype, transcode) for a page at the given settings."""
     # When resizing, always output JPEG. JPEG XL pages are transcoded even at
@@ -228,19 +290,28 @@ def _page_target(abs_path, page, page_name, max_width, trim):
     return _comic_cache_path(abs_path, page) + ext, _MIME_MAP.get(ext, "image/jpeg"), False
 
 
-def _ensure_page(abs_path, page, page_name, max_width, trim, want_data=True):
+def _ensure_page(abs_path, page, page_name, max_width, trim, want_data=True, gone=None):
     """Make sure the page is in the on-disk cache, rendering it if needed.
 
     Returns (cache_file, mimetype, data). data is the page bytes when this call
     (or a concurrent one) produced them, None when the cache file already
     existed, and False when the page could not be read. Concurrent callers for
     the same page share one render.
+
+    gone, if given, reports whether the caller has stopped waiting; a render
+    that hasn't started by then is skipped and data is _ABANDONED.
     """
     cached, mime, transcode = _page_target(abs_path, page, page_name, max_width, trim)
     if os.path.exists(cached):
         return cached, mime, None
 
     def produce():
+        with _render_gate:
+            if gone and gone():
+                return _ABANDONED
+            return render()
+
+    def render():
         if os.path.exists(cached):
             if not want_data:
                 return None
@@ -268,7 +339,12 @@ def _ensure_page(abs_path, page, page_name, max_width, trim, want_data=True):
         _write_cache_atomic(cached, raw)
         return raw
 
-    return cached, mime, singleflight(("comic_page", cached), produce)
+    while True:
+        data = singleflight(("comic_page", cached), produce)
+        # A caller that shared a render someone else abandoned still wants
+        # the page: go again.
+        if data is not _ABANDONED or (gone and gone()):
+            return cached, mime, data
 
 
 # --- Background pre-rendering -------------------------------------------------
@@ -436,10 +512,13 @@ def comic_page():
     with _foreground_lock:
         _foreground_renders += 1
     try:
-        cached, mime, data = _ensure_page(abs_path, page, pages[page], max_width, trim)
+        cached, mime, data = _ensure_page(abs_path, page, pages[page], max_width, trim,
+                                          gone=_client_gone_check())
     finally:
         with _foreground_lock:
             _foreground_renders -= 1
+    if data is _ABANDONED:
+        return "", 499  # nobody is listening
     if data is False:
         return jsonify({"error": "failed to read page"}), 500
     if data is None:
