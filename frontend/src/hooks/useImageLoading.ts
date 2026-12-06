@@ -1,0 +1,133 @@
+import { useEffect, useRef, useState } from "react";
+
+// URLs that finished loading in this session. They come straight from the
+// browser cache, so there is no reason to hold them back while flipping fast.
+const loaded = new Set<string>();
+const LOADED_MAX = 4000;
+
+// A flip that follows the previous one within RAPID_MS counts as "cycling":
+// the request for a page not known to be cached then waits SETTLE_MS, so
+// pages that are skipped past never reach the server at all.
+const RAPID_MS = 250;
+const SETTLE_MS = 120;
+// How long a page may take before the loading indicator appears.
+const SLOW_MS = 300;
+
+/** Start loading url. The returned function aborts the request if it is still running. */
+function startLoad(url: string, onDone: (ok: boolean) => void): () => void {
+  const img = new Image();
+  let done = false;
+  img.onload = () => {
+    done = true;
+    if (loaded.size >= LOADED_MAX) loaded.clear();
+    loaded.add(url);
+    onDone(true);
+  };
+  img.onerror = () => {
+    done = true;
+    onDone(false);
+  };
+  img.src = url;
+  return () => {
+    img.onload = null;
+    img.onerror = null;
+    // Clearing src is what actually cancels the network request.
+    if (!done) img.src = "";
+  };
+}
+
+/**
+ * Show targetUrl only once it has fully loaded, keeping the previous image up
+ * until then. `slow` turns true when the load is taking long enough to
+ * deserve a spinner. Changing targetUrl (or unmounting) cancels the load in
+ * flight. An empty targetUrl leaves the current image alone.
+ */
+export function useImageSwap(targetUrl: string): { displayedUrl: string; slow: boolean } {
+  const [displayedUrl, setDisplayedUrl] = useState("");
+  const [slow, setSlow] = useState(false);
+  const displayedRef = useRef("");
+  const lastChangeRef = useRef(0);
+
+  useEffect(() => {
+    if (!targetUrl || targetUrl === displayedRef.current) {
+      setSlow(false);
+      return;
+    }
+    const now = performance.now();
+    const rapid = now - lastChangeRef.current < RAPID_MS;
+    lastChangeRef.current = now;
+
+    let cancelLoad: (() => void) | null = null;
+    const begin = () => {
+      cancelLoad = startLoad(targetUrl, (ok) => {
+        // On failure keep a working image rather than swapping in a broken one.
+        if (ok || !displayedRef.current) {
+          displayedRef.current = targetUrl;
+          setDisplayedUrl(targetUrl);
+        }
+        clearTimeout(slowTimer);
+        setSlow(false);
+      });
+    };
+    const slowTimer = setTimeout(() => setSlow(true), SLOW_MS);
+    let settleTimer: ReturnType<typeof setTimeout> | null = null;
+    if (rapid && !loaded.has(targetUrl)) settleTimer = setTimeout(begin, SETTLE_MS);
+    else begin();
+
+    return () => {
+      clearTimeout(slowTimer);
+      if (settleTimer) clearTimeout(settleTimer);
+      cancelLoad?.();
+    };
+  }, [targetUrl]);
+
+  return { displayedUrl, slow: slow && !!targetUrl && targetUrl !== displayedUrl };
+}
+
+/**
+ * Preload urls in the given order, a few at a time. When the list changes,
+ * requests for URLs no longer in it are aborted; unmounting aborts them all.
+ */
+export function useImagePreload(urls: string[], concurrency = 2) {
+  const stateRef = useRef({
+    wanted: [] as string[],
+    inflight: new Map<string, () => void>(),
+    failed: new Set<string>(),
+  });
+
+  const key = urls.join("\n");
+  useEffect(() => {
+    const st = stateRef.current;
+    st.wanted = urls;
+    for (const [url, cancel] of st.inflight) {
+      if (!urls.includes(url)) {
+        cancel();
+        st.inflight.delete(url);
+      }
+    }
+    const pump = () => {
+      for (const url of st.wanted) {
+        if (st.inflight.size >= concurrency) return;
+        if (loaded.has(url) || st.failed.has(url) || st.inflight.has(url)) continue;
+        st.inflight.set(
+          url,
+          startLoad(url, (ok) => {
+            st.inflight.delete(url);
+            if (!ok) st.failed.add(url);
+            pump();
+          })
+        );
+      }
+    };
+    pump();
+  }, [key, concurrency]);
+
+  useEffect(() => {
+    const st = stateRef.current;
+    return () => {
+      st.wanted = [];
+      for (const cancel of st.inflight.values()) cancel();
+      st.inflight.clear();
+    };
+  }, []);
+}

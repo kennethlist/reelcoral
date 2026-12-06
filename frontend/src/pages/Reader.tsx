@@ -8,6 +8,8 @@ import {
   EbookInfo,
   getComicInfo,
   comicPageUrl,
+  prewarmComic,
+  cancelComicPrewarm,
   getPdfInfo,
   pdfPageUrl,
   downloadUrl,
@@ -20,6 +22,7 @@ import {
 } from "../api";
 import { usePreferences } from "../hooks/usePreferences";
 import { useFullscreen } from "../hooks/useFullscreen";
+import { useImageSwap, useImagePreload } from "../hooks/useImageLoading";
 import {
   extractTextAndImageInfo,
   buildFontString,
@@ -615,8 +618,11 @@ function ImagePageReader({
 }) {
   const [pageCount, setPageCount] = useState(0);
   const [currentPage, setCurrentPage] = useState(0);
-  const [loading, setLoading] = useState(true);
-  const [displayedUrl, setDisplayedUrl] = useState("");
+  // Path whose page count / start page are loaded. This component stays
+  // mounted when moving to the next/previous file, so until the new file's
+  // info arrives the old page stays on screen and nothing is requested.
+  const [infoPath, setInfoPath] = useState("");
+  const ready = infoPath === path;
   const containerRef = useRef<HTMLDivElement>(null);
   const [containerSize, setContainerSize] = useState({ width: 1200, height: 800 });
 
@@ -646,21 +652,23 @@ function ImagePageReader({
 
   // Load info
   useEffect(() => {
-    setLoading(true);
+    let cancelled = false;
     const fetchInfo = format === "pdf" ? getPdfInfo(path) : getComicInfo(path);
     fetchInfo.then((data) => {
+      if (cancelled) return;
       setPageCount(data.page_count);
       const saved = initialPosition;
       const startPage = saved?.page != null && saved.page < data.page_count ? saved.page : 0;
       setCurrentPage(startPage);
       onPageInfo(startPage + 1, data.page_count);
-      setLoading(false);
+      setInfoPath(path);
     });
+    return () => { cancelled = true; };
   }, [path, format]);
 
   // Update page info when page changes
   useEffect(() => {
-    if (pageCount > 0) {
+    if (ready && pageCount > 0) {
       onPageInfo(currentPage + 1, pageCount);
       savePosition(path, { page: currentPage });
       // Reset scroll-to-top when flipping pages so a previous page's scroll
@@ -671,7 +679,7 @@ function ImagePageReader({
         containerRef.current.scrollTop = 0;
       }
     }
-  }, [currentPage, pageCount]);
+  }, [currentPage, pageCount, ready]);
 
   const goPage = useCallback(
     (delta: number) => {
@@ -703,70 +711,60 @@ function ImagePageReader({
     };
   }, [goPage, goToPage]);
 
-  const imageUrl = useMemo(() => {
-    if (format === "pdf") {
-      const dpr = window.devicePixelRatio || 1;
-      let w = Math.round(containerSize.width * dpr);
-      let h = Math.round(containerSize.height * dpr);
-      if (imageMaxWidth > 0) { w = Math.min(w, imageMaxWidth); h = Math.min(h, imageMaxWidth); }
-      return pdfPageUrl(path, currentPage, settings.pdfFit, w, h);
-    }
-    return comicPageUrl(path, currentPage, imageMaxWidth, settings.trimMargins);
-  }, [path, currentPage, format, settings.pdfFit, settings.trimMargins, containerSize, imageMaxWidth]);
-
-  // Preload nearby pages (prev 1, next 4)
-  useEffect(() => {
-    const pagesToPreload = [currentPage - 1, currentPage + 1, currentPage + 2, currentPage + 3, currentPage + 4];
-    for (const p of pagesToPreload) {
-      if (p >= 0 && p < pageCount) {
-        const img = new Image();
-        if (format === "pdf") {
-          const dpr = window.devicePixelRatio || 1;
-          let w = Math.round(containerSize.width * dpr);
-          let h = Math.round(containerSize.height * dpr);
-          if (imageMaxWidth > 0) { w = Math.min(w, imageMaxWidth); h = Math.min(h, imageMaxWidth); }
-          img.src = pdfPageUrl(path, p, settings.pdfFit, w, h);
-        } else {
-          img.src = comicPageUrl(path, p, imageMaxWidth, settings.trimMargins);
-        }
+  const pageUrl = useCallback(
+    (p: number) => {
+      if (format === "pdf") {
+        const dpr = window.devicePixelRatio || 1;
+        let w = Math.round(containerSize.width * dpr);
+        let h = Math.round(containerSize.height * dpr);
+        if (imageMaxWidth > 0) { w = Math.min(w, imageMaxWidth); h = Math.min(h, imageMaxWidth); }
+        return pdfPageUrl(path, p, settings.pdfFit, w, h);
       }
-    }
-  }, [currentPage, pageCount, path, format, settings.pdfFit, settings.trimMargins, containerSize, imageMaxWidth]);
+      return comicPageUrl(path, p, imageMaxWidth, settings.trimMargins);
+    },
+    [path, format, settings.pdfFit, settings.trimMargins, containerSize, imageMaxWidth]
+  );
 
-  // Track current page for the background preloader without restarting it on every flip
+  const pageMode = settings.navMode === "page";
+  const imageUrl = ready && pageMode ? pageUrl(currentPage) : "";
+  // The page on screen stays until the next one has loaded; flipping again
+  // (or closing the reader) cancels the request still in flight.
+  const { displayedUrl, slow } = useImageSwap(imageUrl);
+
+  // Preload the pages around the current one (next 3, previous 1). Requests
+  // for pages that are no longer nearby are aborted rather than left to pile up.
+  const preloadUrls = useMemo(() => {
+    if (!ready || !pageMode) return [];
+    return [1, 2, -1, 3]
+      .map((d) => currentPage + d)
+      .filter((p) => p >= 0 && p < pageCount)
+      .map(pageUrl);
+  }, [ready, pageMode, currentPage, pageCount, pageUrl]);
+  useImagePreload(preloadUrls);
+
+  // Track current page so the pre-render below starts where the reader is
+  // without restarting on every flip
   const currentPageRef = useRef(currentPage);
   currentPageRef.current = currentPage;
 
-  // Background-preload the whole comic once it's opened, so page switches are instant.
-  // Warms both the browser cache and the server-side extracted-page cache.
-  // Page-flip mode only: scroll mode already lazy-loads pages as they come into view.
+  // Have the server render the whole archive at the current settings in the
+  // background, so page switches are served from its cache. (The browser used
+  // to download every page up front instead, which saturated the connection
+  // on archives of large images and kept going after the reader was closed.)
+  // Later page requests tell the server where the reader is, so it keeps
+  // working outward from there.
   useEffect(() => {
-    if (format === "pdf" || pageCount <= 0 || settings.navMode !== "page") return;
-    let cancelled = false;
-
-    // Visit pages starting near where the reader is, expanding outward.
-    const start = currentPageRef.current;
-    const order: number[] = [];
-    for (let i = start; i < pageCount; i++) order.push(i);
-    for (let i = start - 1; i >= 0; i--) order.push(i);
-
-    let next = 0;
-    const CONCURRENCY = 3;
-    const loadNext = () => {
-      if (cancelled || next >= order.length) return;
-      const p = order[next++];
-      const img = new Image();
-      const after = () => { if (!cancelled) loadNext(); };
-      img.onload = after;
-      img.onerror = after;
-      img.src = comicPageUrl(path, p, imageMaxWidth, settings.trimMargins);
+    if (format === "pdf" || !ready || pageCount <= 0) return;
+    prewarmComic(path, currentPageRef.current, imageMaxWidth, settings.trimMargins);
+    const cancel = () => cancelComicPrewarm(path, imageMaxWidth, settings.trimMargins);
+    window.addEventListener("pagehide", cancel);
+    return () => {
+      window.removeEventListener("pagehide", cancel);
+      cancel();
     };
-    for (let i = 0; i < CONCURRENCY; i++) loadNext();
+  }, [path, ready, pageCount, format, imageMaxWidth, settings.trimMargins]);
 
-    return () => { cancelled = true; };
-  }, [path, pageCount, format, imageMaxWidth, settings.navMode, settings.trimMargins]);
-
-  if (loading) {
+  if (!ready && (!pageMode || !displayedUrl)) {
     return <div className="flex-1 flex items-center justify-center text-gray-400">Loading...</div>;
   }
 
@@ -777,11 +775,7 @@ function ImagePageReader({
           {Array.from({ length: pageCount }, (_, i) => (
             <img
               key={i}
-              src={
-                format === "pdf"
-                  ? pdfPageUrl(path, i, settings.pdfFit, Math.min(Math.round(containerSize.width * (window.devicePixelRatio || 1)), imageMaxWidth || Infinity), Math.min(Math.round(containerSize.height * (window.devicePixelRatio || 1)), imageMaxWidth || Infinity))
-                  : comicPageUrl(path, i, imageMaxWidth, settings.trimMargins)
-              }
+              src={pageUrl(i)}
               alt={`Page ${i + 1}`}
               className="max-w-full"
               loading="lazy"
@@ -827,7 +821,7 @@ function ImagePageReader({
           <div className="w-8 h-8 border-2 border-white/30 border-t-white/80 rounded-full animate-spin" />
         </div>
       )}
-      {/* Visible page: stays until the next page has fully decoded, so there's no flash. */}
+      {/* Visible page: stays until the next page has fully loaded, so there's no flash. */}
       {displayedUrl && (
         <img
           src={displayedUrl}
@@ -836,22 +830,13 @@ function ImagePageReader({
           draggable={false}
         />
       )}
-      {/* Next page loads invisibly on top, then is promoted once it's ready. */}
-      {imageUrl !== displayedUrl && (
-        <img
-          key={imageUrl}
-          src={imageUrl}
-          alt=""
-          aria-hidden
-          className="absolute opacity-0 pointer-events-none"
-          draggable={false}
-          onLoad={() => setDisplayedUrl(imageUrl)}
-          onError={() => {
-            // If we already have a working image, keep showing it rather than
-            // promoting a broken URL and flashing the broken-image icon.
-            if (!displayedUrl) setDisplayedUrl(imageUrl);
-          }}
-        />
+      {/* Next page (or next file) is taking a while: spinner over the page still showing. */}
+      {displayedUrl && (slow || !ready) && (
+        <div className="fixed inset-0 z-10 flex items-center justify-center pointer-events-none">
+          <div className="bg-black/50 rounded-full p-3">
+            <div className="w-8 h-8 border-2 border-white/30 border-t-white/80 rounded-full animate-spin" />
+          </div>
+        </div>
       )}
     </div>
   );
@@ -1396,11 +1381,9 @@ export default function Reader() {
       const next = allFiles[nextIdx];
       const ext = "." + next.name.split(".").pop()?.toLowerCase();
       if (READER_EXTS.has(ext)) {
-        // Atomic URL update + reload. setSearchParams is deferred through
-        // React Router's state cycle, so calling reload() right after can
-        // race and reload the previous URL — which left "next file" stuck
-        // on the current CBZ.
-        window.location.replace(`${window.location.pathname}?path=${encodeURIComponent(next.path)}`);
+        // In-app navigation, not a page reload: a reload would drop out of
+        // fullscreen. The sub-readers reset themselves when the path changes.
+        nav(`/read?path=${encodeURIComponent(next.path)}`, { replace: true });
       } else if (next.is_image) {
         nav(`/gallery?path=${encodeURIComponent(next.path)}`, { replace: true });
       } else if (next.is_audio) {
@@ -1631,7 +1614,6 @@ export default function Reader() {
             )}
             {(format === "pdf" || format === "cbr" || format === "cbz") && (
               <ImagePageReader
-                key={currentPath}
                 path={currentPath}
                 format={format}
                 settings={settings}

@@ -1,9 +1,11 @@
 import os
 import re
 import hashlib
+import logging
+import threading
 import zipfile
 from collections import OrderedDict
-from flask import Blueprint, request, jsonify, send_file
+from flask import Blueprint, request, jsonify, send_file, session
 from flask import current_app
 from io import BytesIO
 
@@ -11,6 +13,7 @@ from offload import run_blocking, singleflight
 from jxl import is_jxl, jxl_to_jpeg
 
 comic_bp = Blueprint("comic", __name__)
+log = logging.getLogger(__name__)
 
 CACHE_DIR = os.environ.get("MEDIA_CACHE_DIR", "/cache/thumbnails")
 COMIC_PAGE_CACHE_SUBDIR = "comic_pages"
@@ -197,6 +200,176 @@ def _write_cache_atomic(cache_path, data):
         pass
 
 
+_MIME_MAP = {".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".png": "image/png",
+             ".gif": "image/gif", ".webp": "image/webp", ".bmp": "image/bmp"}
+
+# Page URLs are stable for a given archive, so let the browser keep them:
+# without this every revisit of a page is a fresh request to the server.
+PAGE_MAX_AGE = 86400
+
+
+def _page_target(abs_path, page, page_name, max_width, trim):
+    """Return (cache_file, mimetype, transcode) for a page at the given settings."""
+    # When resizing, always output JPEG. JPEG XL pages are transcoded even at
+    # full size: browsers can't be relied on to decode JXL and Pillow can't
+    # either, so ffmpeg (libjxl) handles the decode (near-lossless at full size).
+    # Trimming white margins also re-encodes, since the crop changes the pixels.
+    if max_width > 0 or is_jxl(page_name) or trim:
+        return _comic_cache_path(abs_path, page, max_width, trim) + ".jpg", "image/jpeg", True
+    ext = os.path.splitext(page_name)[1].lower()
+    return _comic_cache_path(abs_path, page) + ext, _MIME_MAP.get(ext, "image/jpeg"), False
+
+
+def _ensure_page(abs_path, page, page_name, max_width, trim, want_data=True):
+    """Make sure the page is in the on-disk cache, rendering it if needed.
+
+    Returns (cache_file, mimetype, data). data is the page bytes when this call
+    (or a concurrent one) produced them, None when the cache file already
+    existed, and False when the page could not be read. Concurrent callers for
+    the same page share one render.
+    """
+    cached, mime, transcode = _page_target(abs_path, page, page_name, max_width, trim)
+    if os.path.exists(cached):
+        return cached, mime, None
+
+    def produce():
+        if os.path.exists(cached):
+            if not want_data:
+                return None
+            with open(cached, "rb") as f:
+                return f.read()
+        # Archive decompression and the PIL decode+LANCZOS resize are
+        # CPU-bound — keep them off the event loop.
+        raw = run_blocking(_read_comic_page, abs_path, page_name)
+        if raw is None:
+            return False
+        if transcode:
+            quality = 85 if max_width > 0 else 95
+            if is_jxl(page_name) and not trim:
+                # ffmpeg subprocess: cooperative under gevent, no offload needed.
+                raw = jxl_to_jpeg(raw, max_width, quality=quality)
+            else:
+                if is_jxl(page_name):
+                    # Decode at full size first; Pillow then trims and resizes.
+                    raw = jxl_to_jpeg(raw, 0, quality=95)
+                    if raw is None:
+                        return False
+                raw = run_blocking(_resize_image_data, raw, max_width, quality, trim)
+            if raw is None:
+                return False
+        _write_cache_atomic(cached, raw)
+        return raw
+
+    return cached, mime, singleflight(("comic_page", cached), produce)
+
+
+# --- Background pre-rendering -------------------------------------------------
+# Opening an archive starts one job that walks its pages and renders each at
+# the reader's current settings into the page cache, so flipping pages serves
+# ready-made files instead of decoding and resizing a large image per request.
+# One job per user: opening another archive (or closing the reader) stops it.
+
+PREWARM_WORKERS = 2
+
+
+class _PrewarmJob:
+    def __init__(self, abs_path, pages, max_width, trim, cursor):
+        self.abs_path = abs_path
+        self.pages = pages
+        self.max_width = max_width
+        self.trim = trim
+        self.cursor = cursor  # page the reader is on; work continues from here
+        self.cancelled = False
+        self.claimed = set()
+        self.lock = threading.Lock()
+
+    def matches(self, abs_path, max_width, trim):
+        return (self.abs_path, self.max_width, self.trim) == (abs_path, max_width, trim)
+
+    def _next_page(self):
+        """Claim the nearest unrendered page: ahead of the reader first, then behind."""
+        with self.lock:
+            n = len(self.pages)
+            cursor = min(max(self.cursor, 0), n - 1)
+            for p in list(range(cursor, n)) + list(range(cursor - 1, -1, -1)):
+                if p not in self.claimed:
+                    self.claimed.add(p)
+                    return p
+        return None
+
+    def run(self):
+        while not self.cancelled:
+            p = self._next_page()
+            if p is None:
+                return
+            try:
+                _ensure_page(self.abs_path, p, self.pages[p], self.max_width, self.trim, want_data=False)
+            except Exception as e:
+                log.warning("Comic prewarm failed for %s page %d: %s", self.abs_path, p, e)
+
+
+_prewarm_jobs = {}  # user -> _PrewarmJob
+_prewarm_lock = threading.Lock()
+
+
+def _prewarm_args():
+    data = request.get_json(silent=True) or {}
+    try:
+        return (str(data.get("path", "")), int(data.get("page", 0) or 0),
+                int(data.get("maxWidth", 0) or 0), bool(data.get("trim")))
+    except (TypeError, ValueError):
+        return None
+
+
+@comic_bp.route("/prewarm", methods=["POST"])
+def comic_prewarm():
+    args = _prewarm_args()
+    if args is None:
+        return jsonify({"error": "invalid parameters"}), 400
+    path, page, max_width, trim = args
+    root = current_app.config["MEDIA"]["media"]["root"]
+    abs_path = _resolve_path(root, path)
+    if not abs_path or not os.path.isfile(abs_path):
+        return jsonify({"error": "not found"}), 404
+    pages = _get_comic_pages(abs_path)
+    if not pages:
+        return jsonify({"ok": True})
+
+    user = session.get("user")
+    with _prewarm_lock:
+        old = _prewarm_jobs.get(user)
+        if old and not old.cancelled and old.matches(abs_path, max_width, trim):
+            old.cursor = page
+            return jsonify({"ok": True})
+        if old:
+            old.cancelled = True
+        job = _PrewarmJob(abs_path, pages, max_width, trim, page)
+        _prewarm_jobs[user] = job
+    for _ in range(PREWARM_WORKERS):
+        threading.Thread(target=job.run, daemon=True).start()
+    return jsonify({"ok": True})
+
+
+@comic_bp.route("/prewarm/cancel", methods=["POST"])
+def comic_prewarm_cancel():
+    args = _prewarm_args()
+    if args is None:
+        return jsonify({"error": "invalid parameters"}), 400
+    path, _, max_width, trim = args
+    root = current_app.config["MEDIA"]["media"]["root"]
+    abs_path = _resolve_path(root, path)
+    user = session.get("user")
+    with _prewarm_lock:
+        job = _prewarm_jobs.get(user)
+        # Only stop the exact job being closed: a cancel for the previous
+        # archive (or previous quality setting) can arrive after the next
+        # job has started, and must not kill it.
+        if job and job.matches(abs_path, max_width, trim):
+            job.cancelled = True
+            del _prewarm_jobs[user]
+    return jsonify({"ok": True})
+
+
 @comic_bp.route("/page")
 def comic_page():
     config = current_app.config["MEDIA"]
@@ -215,69 +388,14 @@ def comic_page():
     if page < 0 or page >= len(pages):
         return jsonify({"error": "page out of range"}), 400
 
-    page_name = pages[page]
-    ext = os.path.splitext(page_name)[1].lower()
-    mime_map = {".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".png": "image/png",
-                ".gif": "image/gif", ".webp": "image/webp", ".bmp": "image/bmp"}
-    mime = mime_map.get(ext, "image/jpeg")
-    page_is_jxl = is_jxl(page_name)
+    # Keep the background pre-render working around where the reader is.
+    job = _prewarm_jobs.get(session.get("user"))
+    if job and job.matches(abs_path, max_width, trim):
+        job.cursor = page
 
-    # When resizing, always output JPEG. JPEG XL pages are transcoded even at
-    # full size: browsers can't be relied on to decode JXL and Pillow can't
-    # either, so ffmpeg (libjxl) handles the decode (near-lossless at full size).
-    # Trimming white margins also re-encodes, since the crop changes the pixels.
-    if max_width > 0 or page_is_jxl or trim:
-        cached = _comic_cache_path(abs_path, page, max_width, trim) + ".jpg"
-        if os.path.exists(cached):
-            return send_file(cached, mimetype="image/jpeg")
-
-        def extract_resized():
-            if os.path.exists(cached):
-                with open(cached, "rb") as f:
-                    return f.read()
-            # Archive decompression and the PIL decode+LANCZOS resize are
-            # CPU-bound — keep them off the event loop.
-            raw = run_blocking(_read_comic_page, abs_path, page_name)
-            if raw is None:
-                return None
-            quality = 85 if max_width > 0 else 95
-            if page_is_jxl and not trim:
-                # ffmpeg subprocess: cooperative under gevent, no offload needed.
-                resized = jxl_to_jpeg(raw, max_width, quality=quality)
-            else:
-                if page_is_jxl:
-                    # Decode at full size first; Pillow then trims and resizes.
-                    raw = jxl_to_jpeg(raw, 0, quality=95)
-                    if raw is None:
-                        return None
-                resized = run_blocking(_resize_image_data, raw, max_width, quality, trim)
-            if resized is None:
-                return None
-            _write_cache_atomic(cached, resized)
-            return resized
-
-        data = singleflight(("comic_page", cached), extract_resized)
-        if data is None:
-            return jsonify({"error": "failed to read page"}), 500
-        return send_file(BytesIO(data), mimetype="image/jpeg")
-
-    # No resize — serve original
-    cached = _comic_cache_path(abs_path, page) + ext
-    if os.path.exists(cached):
-        return send_file(cached, mimetype=mime)
-
-    def extract_original():
-        if os.path.exists(cached):
-            with open(cached, "rb") as f:
-                return f.read()
-        raw = run_blocking(_read_comic_page, abs_path, page_name)
-        if raw is None:
-            return None
-        _write_cache_atomic(cached, raw)
-        return raw
-
-    data = singleflight(("comic_page", cached), extract_original)
-    if data is None:
+    cached, mime, data = _ensure_page(abs_path, page, pages[page], max_width, trim)
+    if data is False:
         return jsonify({"error": "failed to read page"}), 500
-
-    return send_file(BytesIO(data), mimetype=mime)
+    if data is None:
+        return send_file(cached, mimetype=mime, max_age=PAGE_MAX_AGE)
+    return send_file(BytesIO(data), mimetype=mime, max_age=PAGE_MAX_AGE)

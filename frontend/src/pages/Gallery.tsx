@@ -3,6 +3,7 @@ import { useSearchParams, useNavigate } from "react-router-dom";
 import { browse, BrowseEntry, setFileStatus, downloadUrl, compressedImageUrl, mediaUrl } from "../api";
 import { usePreferences } from "../hooks/usePreferences";
 import { useFullscreen } from "../hooks/useFullscreen";
+import { useImageSwap, useImagePreload } from "../hooks/useImageLoading";
 
 function isTouchDevice() {
   return "ontouchstart" in window || navigator.maxTouchPoints > 0;
@@ -69,12 +70,9 @@ export default function Gallery() {
   const scrollRef = useRef<HTMLDivElement>(null);
   const settingsRef = useRef<HTMLDivElement>(null);
   const currentIndexRef = useRef(currentIndex);
-  const [showImage, setShowImage] = useState(true);
-  const imageLoadedRef = useRef(false);
   const statusTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const pendingStatusRef = useRef<string | null>(null);
   const pendingStatusValueRef = useRef<"opened" | "completed">("opened");
-  const blackScreenTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   useEffect(() => { currentIndexRef.current = currentIndex; }, [currentIndex]);
 
   // Pinch zoom (touch only). The transform is applied directly to the DOM so
@@ -209,40 +207,24 @@ export default function Gallery() {
     };
   }, [currentIndex, images]);
 
-  useEffect(() => { resetZoom(); }, [currentIndex, images, pageFit, resetZoom]);
+  // The image on screen stays until the next one has loaded (no black frame);
+  // moving on again, or leaving the gallery, cancels the request in flight.
+  const targetImage = images[currentIndex];
+  const { displayedUrl, slow } = useImageSwap(targetImage ? imageSrc(targetImage.path) : "");
 
-  // Reset scroll position and start black-screen timer on image change
+  // Preload the neighbours; requests for images no longer adjacent are aborted
+  useImagePreload(
+    [1, -1, 2]
+      .map((d) => images[currentIndex + d])
+      .filter(Boolean)
+      .map((e) => imageSrc(e.path))
+  );
+
+  // Reset zoom and scroll position once the new image is actually showing
   useEffect(() => {
+    resetZoom();
     if (scrollRef.current) scrollRef.current.scrollTop = 0;
-    imageLoadedRef.current = false;
-    if (blackScreenTimer.current) clearTimeout(blackScreenTimer.current);
-    // After 300ms, if image hasn't loaded yet, hide old image (show black)
-    blackScreenTimer.current = setTimeout(() => {
-      if (!imageLoadedRef.current) setShowImage(false);
-    }, 300);
-    return () => {
-      if (blackScreenTimer.current) clearTimeout(blackScreenTimer.current);
-    };
-  }, [currentIndex, images, prefs.image_max_width]);
-
-  // Preload adjacent images (cancel old preloads on re-run/unmount)
-  useEffect(() => {
-    if (images.length === 0) return;
-    const preloads: HTMLImageElement[] = [];
-    for (const offset of [-1, 1]) {
-      const idx = currentIndex + offset;
-      if (idx >= 0 && idx < images.length) {
-        const path = images[idx].path;
-        const url = imageSrc(path);
-        const img = new Image();
-        img.src = url;
-        preloads.push(img);
-      }
-    }
-    return () => {
-      for (const img of preloads) img.src = "";
-    };
-  }, [currentIndex, images, prefs.image_max_width]);
+  }, [displayedUrl, pageFit, resetZoom]);
 
   const goTo = useCallback(
     (delta: number) => {
@@ -678,29 +660,25 @@ export default function Gallery() {
         </div>
       </div>
 
-      {/* Loading spinner */}
-      {!showImage && (
-        <div className="absolute inset-0 z-[5] flex items-center justify-center">
-          <div className="w-10 h-10 border-4 border-white/20 border-t-white/80 rounded-full animate-spin" />
-        </div>
-      )}
-
-      {/* Image area */}
-      {currentImage && (
+      {/* Image area: keeps showing the previous image while the next one loads */}
+      {currentImage && displayedUrl && (
         <div ref={scrollRef} className={`absolute inset-0 flex ${pageFit === "width" ? "items-start overflow-y-auto" : "items-center"} justify-center`} style={{ paddingTop: "env(safe-area-inset-top)", transformOrigin: "0 0" }}>
           <img
             ref={imgRef}
-            src={imageSrc(currentImage.path)}
+            src={displayedUrl}
             alt={currentImage.name}
             className={pageFit === "width" ? "w-full h-auto" : pageFit === "height" ? "h-full w-auto" : "w-full h-full object-contain"}
-            style={showImage ? undefined : { visibility: "hidden" }}
             draggable={false}
-            onLoad={() => {
-              imageLoadedRef.current = true;
-              if (blackScreenTimer.current) clearTimeout(blackScreenTimer.current);
-              setShowImage(true);
-            }}
           />
+        </div>
+      )}
+
+      {/* Loading spinner: over the current image when the next is slow, or alone on first load */}
+      {(slow || !displayedUrl) && (
+        <div className="absolute inset-0 z-[5] flex items-center justify-center pointer-events-none">
+          <div className="bg-black/50 rounded-full p-3">
+            <div className="w-10 h-10 border-4 border-white/20 border-t-white/80 rounded-full animate-spin" />
+          </div>
         </div>
       )}
 
