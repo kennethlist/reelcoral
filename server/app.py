@@ -3,6 +3,7 @@ import logging
 import yaml
 from datetime import timedelta
 from flask import Flask, send_from_directory
+from flask.sessions import SecureCookieSessionInterface
 from werkzeug.middleware.proxy_fix import ProxyFix
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(name)s %(levelname)s %(message)s")
@@ -16,10 +17,28 @@ def load_config():
     with open(config_path) as f:
         return yaml.safe_load(f)
 
+class CacheFriendlySessionInterface(SecureCookieSessionInterface):
+    """Leave the session cookie off responses the browser is meant to cache.
+
+    Sessions are permanent, so Flask re-issues the cookie (with a new
+    timestamp) on every response and marks it "Vary: Cookie". For a response
+    with a max-age that defeats the browser cache: by the time the URL is
+    requested again the cookie has changed, the cached copy no longer matches,
+    and the file is downloaded again. Every other response still refreshes
+    the cookie.
+    """
+
+    def save_session(self, app, session, response):
+        if response.cache_control.max_age and not session.modified:
+            return
+        super().save_session(app, session, response)
+
+
 def create_app():
     config = load_config()
 
     app = Flask(__name__, static_folder=None)
+    app.session_interface = CacheFriendlySessionInterface()
     app.secret_key = config["server"]["secret"]
     app.permanent_session_lifetime = timedelta(days=365)
     app.config["SESSION_COOKIE_SECURE"] = False

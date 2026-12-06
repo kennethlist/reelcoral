@@ -87,12 +87,15 @@ export function useImageSwap(targetUrl: string): { displayedUrl: string; slow: b
 /**
  * Preload urls in the given order, a few at a time. When the list changes,
  * requests for URLs no longer in it are aborted; unmounting aborts them all.
+ * While `paused`, no new requests start (ones already running carry on), so
+ * the image the user is waiting for isn't competing with its neighbours.
  */
-export function useImagePreload(urls: string[], concurrency = 2) {
+export function useImagePreload(urls: string[], concurrency = 2, paused = false) {
   const stateRef = useRef({
     wanted: [] as string[],
     inflight: new Map<string, () => void>(),
     failed: new Set<string>(),
+    paused: false,
   });
 
   const key = urls.join("\n");
@@ -105,7 +108,9 @@ export function useImagePreload(urls: string[], concurrency = 2) {
         st.inflight.delete(url);
       }
     }
+    st.paused = paused;
     const pump = () => {
+      if (st.paused) return;
       for (const url of st.wanted) {
         if (st.inflight.size >= concurrency) return;
         if (loaded.has(url) || st.failed.has(url) || st.inflight.has(url)) continue;
@@ -120,7 +125,7 @@ export function useImagePreload(urls: string[], concurrency = 2) {
       }
     };
     pump();
-  }, [key, concurrency]);
+  }, [key, concurrency, paused]);
 
   useEffect(() => {
     const st = stateRef.current;

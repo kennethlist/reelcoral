@@ -3,6 +3,7 @@ import re
 import hashlib
 import logging
 import threading
+import time
 import zipfile
 from collections import OrderedDict
 from flask import Blueprint, request, jsonify, send_file, session
@@ -165,6 +166,13 @@ def _resize_image_data(data, max_width, quality=85, trim=False):
     that is > 0) and with white margins cropped off all four sides when trim is set."""
     from PIL import Image as PILImage
     img = PILImage.open(BytesIO(data))
+    if img.format == "JPEG" and 0 < max_width < img.width:
+        # Let libjpeg downscale while decoding (1/2, 1/4 or 1/8, never below
+        # the size asked for): several times faster than decoding a large scan
+        # in full only to shrink it. Trimming keeps extra pixels in hand since
+        # the crop narrows the page before the final resize.
+        want = max_width * 2 if trim else max_width
+        img.draft(None, (want, max(1, round(img.height * want / img.width))))
     if trim:
         box = _white_margin_box(img)
         if box:
@@ -172,7 +180,7 @@ def _resize_image_data(data, max_width, quality=85, trim=False):
     if 0 < max_width < img.width:
         ratio = max_width / img.width
         new_size = (max_width, round(img.height * ratio))
-        img = img.resize(new_size, PILImage.LANCZOS)
+        img = img.resize(new_size, PILImage.LANCZOS, reducing_gap=3.0)
     # JPEG only supports L, RGB, CMYK, YCbCr. Convert anything else (RGBA, LA, P, I, F, 1, ...)
     # to RGB so the save call doesn't raise "cannot write mode X as JPEG". A few premultiplied
     # modes (La, RGBa) can't go straight to RGB — route them through LA / RGBA first.
@@ -271,6 +279,31 @@ def _ensure_page(abs_path, page, page_name, max_width, trim, want_data=True):
 
 PREWARM_WORKERS = 2
 
+# Pages being rendered for a request right now. The background job waits while
+# this is non-zero, so the page the reader is waiting on gets the CPU.
+_foreground_renders = 0
+_foreground_lock = threading.Lock()
+
+
+def _prewarm_order(cursor, n, direction):
+    """Yield page indexes working outward from cursor: two in the direction
+    the reader is moving for every one the other way."""
+    yield cursor
+    fwd = back = 1
+    while True:
+        more_fwd = 0 <= cursor + direction * fwd < n
+        more_back = 0 <= cursor - direction * back < n
+        if not more_fwd and not more_back:
+            return
+        for _ in range(2):
+            p = cursor + direction * fwd
+            if 0 <= p < n:
+                yield p
+            fwd += 1
+        if more_back:
+            yield cursor - direction * back
+        back += 1
+
 
 class _PrewarmJob:
     def __init__(self, abs_path, pages, max_width, trim, cursor):
@@ -279,6 +312,7 @@ class _PrewarmJob:
         self.max_width = max_width
         self.trim = trim
         self.cursor = cursor  # page the reader is on; work continues from here
+        self.direction = 1    # which way the reader last moved
         self.cancelled = False
         self.claimed = set()
         self.lock = threading.Lock()
@@ -286,12 +320,19 @@ class _PrewarmJob:
     def matches(self, abs_path, max_width, trim):
         return (self.abs_path, self.max_width, self.trim) == (abs_path, max_width, trim)
 
+    def seek(self, page):
+        """The reader moved to page: keep working around it, favouring that direction."""
+        with self.lock:
+            if page != self.cursor:
+                self.direction = 1 if page > self.cursor else -1
+                self.cursor = page
+
     def _next_page(self):
-        """Claim the nearest unrendered page: ahead of the reader first, then behind."""
+        """Claim the unrendered page nearest the reader, on either side."""
         with self.lock:
             n = len(self.pages)
             cursor = min(max(self.cursor, 0), n - 1)
-            for p in list(range(cursor, n)) + list(range(cursor - 1, -1, -1)):
+            for p in _prewarm_order(cursor, n, self.direction):
                 if p not in self.claimed:
                     self.claimed.add(p)
                     return p
@@ -299,6 +340,9 @@ class _PrewarmJob:
 
     def run(self):
         while not self.cancelled:
+            if _foreground_renders:
+                time.sleep(0.02)
+                continue
             p = self._next_page()
             if p is None:
                 return
@@ -339,7 +383,7 @@ def comic_prewarm():
     with _prewarm_lock:
         old = _prewarm_jobs.get(user)
         if old and not old.cancelled and old.matches(abs_path, max_width, trim):
-            old.cursor = page
+            old.seek(page)
             return jsonify({"ok": True})
         if old:
             old.cancelled = True
@@ -388,12 +432,14 @@ def comic_page():
     if page < 0 or page >= len(pages):
         return jsonify({"error": "page out of range"}), 400
 
-    # Keep the background pre-render working around where the reader is.
-    job = _prewarm_jobs.get(session.get("user"))
-    if job and job.matches(abs_path, max_width, trim):
-        job.cursor = page
-
-    cached, mime, data = _ensure_page(abs_path, page, pages[page], max_width, trim)
+    global _foreground_renders
+    with _foreground_lock:
+        _foreground_renders += 1
+    try:
+        cached, mime, data = _ensure_page(abs_path, page, pages[page], max_width, trim)
+    finally:
+        with _foreground_lock:
+            _foreground_renders -= 1
     if data is False:
         return jsonify({"error": "failed to read page"}), 500
     if data is None:
