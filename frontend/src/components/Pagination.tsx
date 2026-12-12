@@ -7,40 +7,52 @@ interface Props {
   onPageChange: (page: number) => void;
 }
 
-function getPageNumbers(current: number, total: number): (number | null)[] {
+interface PageItem {
+  page: number;
+  landmark: boolean; // a jump point, drawn quietly; the rest are full buttons
+  gapBefore: boolean; // pages were skipped before this one
+  minor: boolean; // every other landmark: hidden on small screens
+}
+
+function getPageNumbers(current: number, total: number): PageItem[] {
   if (total <= 7) {
-    return Array.from({ length: total }, (_, i) => i + 1);
+    return Array.from({ length: total }, (_, i) => ({ page: i + 1, landmark: false, gapBefore: false, minor: false }));
   }
 
-  const shown = new Set<number>([1, total]);
+  const core = new Set<number>([1, total]);
 
   // The current page and its neighbours (a run of five near either end).
   const lo = current <= 4 ? 1 : current >= total - 3 ? total - 4 : current - 1;
   const hi = current <= 4 ? 5 : current >= total - 3 ? total : current + 1;
-  for (let i = lo; i <= hi; i++) shown.add(i);
+  for (let i = lo; i <= hi; i++) core.add(i);
 
   // Landmarks for jumping across a long list: every ~15% of the way through,
   // on round numbers (multiples of the step) so they stay put while paging.
   // Ones too close to the current run are left out to keep the bar short.
+  const landmarks = new Set<number>();
+  let step = 0;
   if (total > 12) {
-    let step = Math.max(2, Math.round(total * 0.15));
+    step = Math.max(2, Math.round(total * 0.15));
     if (step >= 10) step = Math.round(step / 5) * 5;
     for (let p = step; p < total; p += step) {
-      if (p < lo - step / 2 || p > hi + step / 2) shown.add(p);
+      if (!core.has(p) && (p < lo - step / 2 || p > hi + step / 2)) landmarks.add(p);
     }
   }
 
-  // Sorted, with "..." for gaps; a gap of a single page shows that page instead.
-  const sorted = [...shown].sort((a, b) => a - b);
-  const pages: (number | null)[] = [];
+  // Sorted, marking gaps; a gap of a single page shows that page instead.
+  const sorted = [...core, ...landmarks].sort((a, b) => a - b);
+  // On small screens only every other landmark shows (odd multiples of the
+  // step drop out), so the bar fits on one line; not when the step is so
+  // small that the landmarks run into each other.
+  const isMinor = (p: number) => landmarks.has(p) && step >= 4 && (p / step) % 2 === 1;
+  const items: PageItem[] = [];
   let prev = 0;
   for (const p of sorted) {
-    if (p - prev === 2) pages.push(p - 1);
-    else if (p - prev > 2) pages.push(null);
-    pages.push(p);
+    if (p - prev === 2) items.push({ page: p - 1, landmark: landmarks.has(p) || landmarks.has(prev), gapBefore: false, minor: false });
+    items.push({ page: p, landmark: landmarks.has(p), gapBefore: p - prev > 2, minor: isMinor(p) });
     prev = p;
   }
-  return pages;
+  return items;
 }
 
 const btn =
@@ -70,7 +82,7 @@ export default function Pagination({ page, total, limit, onPageChange }: Props) 
       <button
         onClick={() => onPageChange(1)}
         disabled={page <= 1}
-        className={navBtn}
+        className={`${navBtn} hidden sm:block`}
         title="First page"
       >
         &laquo;
@@ -85,25 +97,21 @@ export default function Pagination({ page, total, limit, onPageChange }: Props) 
       </button>
 
       {/* Page numbers */}
-      {pages.map((p, i) =>
-        p === null ? (
-          <span key={`e${i}`} className="text-gray-500 text-sm px-1">
-            ...
-          </span>
-        ) : (
-          <button
-            key={p}
-            onClick={() => onPageChange(p)}
-            className={`${btn} ${
-              p === page
-                ? "bg-blue-600 text-white"
-                : "bg-gray-800 text-gray-300 hover:bg-gray-700"
-            }`}
-          >
-            {p}
-          </button>
-        )
-      )}
+      {pages.map(({ page: p, landmark, gapBefore, minor }) => (
+        <button
+          key={p}
+          onClick={() => onPageChange(p)}
+          className={`${btn} ${gapBefore ? "ml-2" : ""} ${minor ? "hidden sm:block" : ""} ${
+            p === page
+              ? "bg-blue-600 text-white"
+              : landmark
+              ? "text-xs text-gray-500 hover:text-gray-200 hover:bg-gray-800"
+              : "bg-gray-800 text-gray-300 hover:bg-gray-700"
+          }`}
+        >
+          {p}
+        </button>
+      ))}
 
       {/* Next / Last */}
       <button
@@ -117,7 +125,7 @@ export default function Pagination({ page, total, limit, onPageChange }: Props) 
       <button
         onClick={() => onPageChange(totalPages)}
         disabled={page >= totalPages}
-        className={navBtn}
+        className={`${navBtn} hidden sm:block`}
         title="Last page"
       >
         &raquo;
