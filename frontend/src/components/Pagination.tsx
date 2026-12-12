@@ -12,21 +12,34 @@ function getPageNumbers(current: number, total: number): (number | null)[] {
     return Array.from({ length: total }, (_, i) => i + 1);
   }
 
-  const pages: (number | null)[] = [1];
+  const shown = new Set<number>([1, total]);
 
-  if (current <= 4) {
-    // Near start: 1 2 3 4 5 ... last
-    for (let i = 2; i <= 5; i++) pages.push(i);
-    pages.push(null, total);
-  } else if (current >= total - 3) {
-    // Near end: 1 ... n-4 n-3 n-2 n-1 last
-    pages.push(null);
-    for (let i = total - 4; i <= total; i++) pages.push(i);
-  } else {
-    // Middle: 1 ... c-1 c c+1 ... last
-    pages.push(null, current - 1, current, current + 1, null, total);
+  // The current page and its neighbours (a run of five near either end).
+  const lo = current <= 4 ? 1 : current >= total - 3 ? total - 4 : current - 1;
+  const hi = current <= 4 ? 5 : current >= total - 3 ? total : current + 1;
+  for (let i = lo; i <= hi; i++) shown.add(i);
+
+  // Landmarks for jumping across a long list: every ~15% of the way through,
+  // on round numbers (multiples of the step) so they stay put while paging.
+  // Ones too close to the current run are left out to keep the bar short.
+  if (total > 12) {
+    let step = Math.max(2, Math.round(total * 0.15));
+    if (step >= 10) step = Math.round(step / 5) * 5;
+    for (let p = step; p < total; p += step) {
+      if (p < lo - step / 2 || p > hi + step / 2) shown.add(p);
+    }
   }
 
+  // Sorted, with "..." for gaps; a gap of a single page shows that page instead.
+  const sorted = [...shown].sort((a, b) => a - b);
+  const pages: (number | null)[] = [];
+  let prev = 0;
+  for (const p of sorted) {
+    if (p - prev === 2) pages.push(p - 1);
+    else if (p - prev > 2) pages.push(null);
+    pages.push(p);
+    prev = p;
+  }
   return pages;
 }
 
